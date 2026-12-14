@@ -1,0 +1,5 @@
+if(CONFIG_BT_NIMBLE_ENABLED)
+    idf_component_register(SRCS "guaitamesh_ble.c" PRIV_REQUIRES bt esp_hw_support)
+else()
+    idf_component_register(PRIV_REQUIRES bt esp_hw_support)
+endif()
