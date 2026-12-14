@@ -1,0 +1,5 @@
+[package]
+name = "esp_idf_sys"
+version = "0.0.0"
+edition = "2021"
+description = "Substitut mínim d'esp-idf-sys per compilar el camí Meshtastic a l'amfitrió (només vTaskDelay)."

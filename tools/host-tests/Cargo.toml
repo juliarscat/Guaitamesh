@@ -1,0 +1,12 @@
+[package]
+name = "guaitamesh-host-tests"
+version = "0.1.0"
+edition = "2021"
+description = "Proves d'amfitrió del camí Meshtastic de GuaitaMesh; inclou els mòduls del firmware per #[path] sense duplicar codi."
+
+[dependencies]
+heapless = "0.8"
+esp_idf_sys = { path = "shims/esp-idf-sys" }
+guaitamesh-meshtastic-pki = { path = "../../crates/meshtastic-pki" }
+
+[workspace]

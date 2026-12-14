@@ -1,0 +1,115 @@
+[package]
+name = "guaitamesh"
+version = "2.1.0-dev.4"
+edition = "2021"
+authors = ["Júlia Rosell Saldaña"]
+description = "GuaitaMesh: firmware Meshtastic i MeshCore per a l'Elecrow ThinkNode M5 (ESP32-S3, SX1262, E-Ink)"
+license = "MIT"
+readme = "README.md"
+keywords = ["meshtastic", "meshcore", "lora", "esp32", "firmware"]
+categories = ["embedded"]
+
+[dependencies]
+guaitamesh-meshcore-wire = { path = "crates/meshcore-wire", optional = true }
+guaitamesh-meshtastic-pki = { path = "crates/meshtastic-pki", optional = true }
+esp-idf-hal = { version = "0.45", features = ["critical-section"] }
+esp-idf-svc = "0.51"
+esp-idf-sys = { version = "0.36", features = ["binstart"] }
+embedded-hal = "1.0"
+embedded-io = "0.6"
+heapless = "0.8"
+nb = "1.1"
+critical-section = "1.2"
+log = "0.4"
+
+[build-dependencies]
+embuild = "0.33"
+
+[features]
+default = ["ble"]
+ble = []
+meshtastic = []
+rnode = []
+thinknode-m5-p0 = []
+thinknode-m5-p1 = []
+thinknode-m5-p2 = []
+thinknode-m5-p3 = []
+thinknode-m5-p4 = ["dep:guaitamesh-meshcore-wire"]
+thinknode-m5-p4tx = ["dep:guaitamesh-meshcore-wire"]
+thinknode-m5-p4msg = ["dep:guaitamesh-meshcore-wire"]
+thinknode-m5-p5 = []
+thinknode-m5-p6 = ["dep:guaitamesh-meshcore-wire"]
+thinknode-m5-p6tx = ["thinknode-m5-p6"]
+thinknode-m5-p7 = ["thinknode-m5-p6tx", "dep:guaitamesh-meshtastic-pki"]
+thinknode-m5-v2 = ["thinknode-m5-p7"]
+
+[profile.release]
+opt-level = "s"
+lto = false
+codegen-units = 1
+debug = true
+
+[profile.dev]
+debug = true
+opt-level = "z"
+
+[[bin]]
+name = "lunarcore"
+path = "src/main.rs"
+
+# GuaitaMesh 2.0 (fita v2).
+[[bin]]
+name = "guaitamesh"
+path = "src/bin/guaitamesh.rs"
+required-features = ["thinknode-m5-v2"]
+
+[[bin]]
+name = "guaitamesh-p0"
+path = "src/bin/guaitamesh_p0.rs"
+required-features = ["thinknode-m5-p0"]
+
+[[bin]]
+name = "guaitamesh-p1"
+path = "src/bin/guaitamesh_p1.rs"
+required-features = ["thinknode-m5-p1"]
+
+[[bin]]
+name = "guaitamesh-p2"
+path = "src/bin/guaitamesh_p2.rs"
+required-features = ["thinknode-m5-p2"]
+
+[[bin]]
+name = "guaitamesh-p3"
+path = "src/bin/guaitamesh_p3.rs"
+required-features = ["thinknode-m5-p3"]
+
+[[bin]]
+name = "guaitamesh-p4"
+path = "src/bin/guaitamesh_p4.rs"
+required-features = ["thinknode-m5-p4"]
+
+[workspace]
+members = ["crates/meshcore-wire", "crates/meshtastic-pki"]
+
+[[bin]]
+name = "guaitamesh-p4tx"
+path = "src/bin/guaitamesh_p4tx.rs"
+required-features = ["thinknode-m5-p4tx"]
+
+[[bin]]
+name = "guaitamesh-p4msg"
+path = "src/bin/guaitamesh_p4msg.rs"
+required-features = ["thinknode-m5-p4msg"]
+
+[[bin]]
+name = "guaitamesh-p5"
+path = "src/bin/guaitamesh_p5.rs"
+required-features = ["thinknode-m5-p5"]
+
+[[bin]]
+name = "guaitamesh-p6"
+path = "src/bin/guaitamesh_p6.rs"
+required-features = ["thinknode-m5-p6"]
+
+[[package.metadata.esp-idf-sys.extra_components]]
+component_dirs = ["boards/thinknode-m5/ble"]
