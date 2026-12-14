@@ -216,6 +216,8 @@ export RUSTUP_TOOLCHAIN=stable T=x86_64-unknown-linux-gnu
 GuaitaMesh és obra de **Júlia Rosell Saldaña**.
 Han col·laborat les IA Gepi i Nex en la realització d'aquest projecte.
 
+GuaitaMesh és també fruit d'una voluntat de cooperació entre intel·ligència humana i artificial, basada en el coneixement compartit, el rigor i la sobirania tecnològica.
+
 GuaitaMesh parteix de LunarCore, un firmware Rust multiprotocol per a ESP32-S3
 amb llicència MIT. El codi d'aquest repositori també té llicència MIT
 ([`LICENSE`](LICENSE)). Els binaris inclouen ESP-IDF, amb llicència Apache 2.0
