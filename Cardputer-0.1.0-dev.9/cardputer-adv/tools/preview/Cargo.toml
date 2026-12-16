@@ -1,0 +1,12 @@
+[package]
+name = "guaitamesh-cardputer-preview"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Renderitza al PC les pantalles del GuaitaMesh del Cardputer ADV amb el seu propi codi de dibuix."
+
+[workspace]
+
+[features]
+default = ["cardputer-adv"]
+cardputer-adv = []

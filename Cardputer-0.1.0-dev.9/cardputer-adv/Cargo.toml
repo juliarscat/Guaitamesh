@@ -1,0 +1,59 @@
+[package]
+name = "guaitamesh-cardputer"
+version = "0.1.0-dev.9"
+edition = "2021"
+authors = ["Júlia Rosell Saldaña"]
+description = "GuaitaMesh per al M5Stack Cardputer ADV amb Cap LoRa-1262: Meshtastic i MeshCore amb teclat"
+license = "MIT"
+
+# Projecte independent: no forma part del firmware del ThinkNode M5. Reutilitza
+# sense canvis els mòduls de protocol de `../src` i té còpies pròpies dels que
+# depenen del maquinari (pantalla, teclat, GPS, ràdio, USB, emmagatzematge).
+[workspace]
+
+[[bin]]
+name = "guaitamesh-cardputer"
+path = "src/main.rs"
+
+[dependencies]
+guaitamesh-meshcore-wire = { path = "../crates/meshcore-wire" }
+guaitamesh-meshtastic-pki = { path = "../crates/meshtastic-pki" }
+esp-idf-hal = { version = "0.45", features = ["critical-section", "experimental"] }
+esp-idf-svc = { version = "0.51", features = ["experimental"] }
+esp-idf-sys = { version = "0.36", features = ["binstart"] }
+embedded-hal = "1.0"
+embedded-io = "0.6"
+heapless = "0.8"
+nb = "1.1"
+critical-section = "1.2"
+log = "0.4"
+# Còpia xifrada de la configuració a la microSD (AES-256-CCM, PBKDF2-HMAC-SHA256).
+aes = "=0.8.4"
+ccm = { version = "=0.5.0", default-features = false }
+hmac = "=0.12.1"
+sha2 = { version = "=0.10.9", default-features = false }
+
+[build-dependencies]
+embuild = "0.33"
+
+[features]
+# Els mòduls compartits de `../src` es compilen tal com a la fita v2 del M5.
+default = ["cardputer-adv", "thinknode-m5-v2", "thinknode-m5-p7", "thinknode-m5-p6tx", "thinknode-m5-p6", "ble"]
+cardputer-adv = []
+thinknode-m5-v2 = []
+thinknode-m5-p7 = []
+thinknode-m5-p6tx = []
+thinknode-m5-p6 = []
+thinknode-m5-p4tx = []
+thinknode-m5-p4msg = []
+ble = []
+
+[profile.release]
+opt-level = "s"
+lto = false
+codegen-units = 1
+debug = true
+
+[[package.metadata.esp-idf-sys.extra_components]]
+# Còpia pròpia del Bluetooth (noms del Cardputer); la del M5 no es toca.
+component_dirs = ["ble"]
