@@ -186,13 +186,16 @@ pub enum Action {
     SetLight(Light),
     /// Esborra l'historial de la bústia d'una xarxa (es conserven els preferits).
     ClearInbox(Network),
+    /// Crea o edita un canal de la xarxa activa. `hex`: clau manual en nibles
+    /// hex; `None`: el firmware en genera una d'aleatòria de 16 bytes.
+    SaveChannel { network: Network, index: u8, name: String, hex: Option<String> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Entry { Inbox, Quick, Peers, Network, Gps, Mode, Light, Radio, Battery, Stats, Bluetooth, Sound, System, Credits }
+enum Entry { Inbox, Quick, Peers, Channels, Network, Gps, Mode, Light, Radio, Battery, Stats, Bluetooth, Sound, System, Credits }
 
-const MENU: [Entry; 14] = [
-    Entry::Inbox, Entry::Quick, Entry::Peers, Entry::Network, Entry::Gps, Entry::Mode, Entry::Light, Entry::Radio,
+const MENU: [Entry; 15] = [
+    Entry::Inbox, Entry::Quick, Entry::Peers, Entry::Channels, Entry::Network, Entry::Gps, Entry::Mode, Entry::Light, Entry::Radio,
     Entry::Battery, Entry::Stats, Entry::Bluetooth, Entry::Sound, Entry::System, Entry::Credits,
 ];
 
@@ -201,6 +204,7 @@ fn entry_label(entry: Entry, network: Network) -> &'static str {
         Entry::Inbox => "Bústia",
         Entry::Quick => "Missatges ràpids",
         Entry::Peers => match network { Network::Meshtastic => "Nodes", Network::MeshCore => "Contactes" },
+        Entry::Channels => "Canals",
         Entry::Network => "Xarxa",
         Entry::Gps => "GPS",
         Entry::Mode => "Mode",
@@ -223,6 +227,8 @@ fn menu_index(entry: Entry) -> usize {
 enum Screen {
     Home,
     Menu(usize),
+    /// Submenú de la bústia: canals amb missatges (índex de la llista).
+    BustiaCanals(usize),
     Inbox(usize),
     Read(usize, usize),
     Quick(usize),
@@ -245,15 +251,72 @@ enum Screen {
     DirectConfirm(usize, usize),
     Mode(usize),
     Light(usize),
+    /// Llista de ranures de canal de la xarxa activa.
+    Channels(usize),
+    ChannelName(u8),
+    ChannelKey(u8),
+    ChannelHex(u8),
+    ChannelKeyShow(u8),
+}
+
+/// Jocs de caràcters per escriure amb dues tecles. L'últim és la marca ✓
+/// d'acabat: després de cada acceptació el cursor torna al principi, i d'allí
+/// la ✓ queda a un UpShort de distància.
+const NAME_CHARS: usize = 64; // A–Z, a–z, 0–9, espai i ✓
+fn name_char(i: usize) -> char {
+    match i {
+        0..=25 => (b'A' + i as u8) as char,
+        26..=51 => (b'a' + (i - 26) as u8) as char,
+        52..=61 => (b'0' + (i - 52) as u8) as char,
+        62 => ' ',
+        _ => '✓',
+    }
+}
+
+const HEX_CHARS: usize = 17; // 0–9, a–f i ✓
+fn hex_char(i: usize) -> char {
+    if i == 16 { '✓' } else { b"0123456789abcdef"[i] as char }
+}
+
+/// Ranures de canal per xarxa (`companion::CHANNELS` i `CHANNEL_SLOTS`).
+fn channel_slots(network: Network) -> usize {
+    match network { Network::MeshCore => 4, Network::Meshtastic => 8 }
+}
+
+/// Longituds vàlides de clau manual (nibles hex) per xarxa.
+fn key_hex_ok(network: Network, nibbles: usize) -> bool {
+    match network {
+        Network::MeshCore => nibbles == 32,                // clau de 16 bytes
+        Network::Meshtastic => matches!(nibbles, 32 | 64), // 16 o 32 bytes
+    }
+}
+
+const KEY_OPTIONS: [&str; 2] = ["Clau aleatòria", "Clau manual (hex)"];
+
+/// Estat de l'editor de canals: nom i clau manual.
+#[derive(Clone, Default)]
+struct ChannelEditor {
+    index: u8,
+    typed: String,
+    current: usize,
+    key_option: usize,
+    hex: String,
+    hex_current: usize,
 }
 
 pub struct Ui {
     screen: Screen,
     pub locked: bool,
+    /// Tots els missatges de la xarxa activa (per al submenú de canals).
+    inbox_all: Vec<Message>,
+    /// Canal filtrat a la llista `inbox` (`Some(0xff)` = directes).
+    filter: Option<u8>,
     inbox: Vec<Message>,
     peers: Vec<Peer>,
     /// Missatge temporal (confirmacions) i fins quan es mostra.
     notice: Option<(String, u64)>,
+    editor: ChannelEditor,
+    key_shown: String,
 }
 
 impl Default for Ui {
@@ -264,14 +327,31 @@ impl Default for Ui {
 
 impl Ui {
     pub fn new() -> Self {
-        Self { screen: Screen::Home, locked: false, inbox: Vec::new(), peers: Vec::new(), notice: None }
+        Self { screen: Screen::Home, locked: false, inbox_all: Vec::new(), filter: None, inbox: Vec::new(),
+               peers: Vec::new(), notice: None,
+               editor: ChannelEditor::default(), key_shown: String::new() }
     }
 
     pub fn set_inbox(&mut self, messages: Vec<Message>) {
-        self.inbox = messages;
+        self.inbox_all = messages;
+        self.apply_filter();
         if let Screen::Inbox(selected) | Screen::Read(selected, _) = &mut self.screen {
             *selected = (*selected).min(self.inbox.len().saturating_sub(1));
         }
+    }
+
+    /// Reaplica el filtre del canal a la llista visible.
+    fn apply_filter(&mut self) {
+        self.inbox = match self.filter {
+            None => self.inbox_all.clone(),
+            Some(channel) => self.inbox_all.iter().filter(|message| message.channel == channel).cloned().collect(),
+        };
+    }
+
+    /// La posició del canal filtrat a la llista del submenú.
+    fn filter_index(&self, status: &Status) -> usize {
+        let channels = bustia_channels(status, &self.inbox_all);
+        self.filter.and_then(|channel| channels.iter().position(|(c, _)| *c == channel)).unwrap_or(0)
     }
 
     pub fn set_peers(&mut self, peers: Vec<Peer>) {
@@ -286,11 +366,18 @@ impl Ui {
     }
 
     pub fn wants_inbox(&self) -> bool {
-        matches!(self.screen, Screen::Inbox(_) | Screen::Read(..))
+        matches!(self.screen, Screen::BustiaCanals(_) | Screen::Inbox(_) | Screen::Read(..))
     }
 
     pub fn notify(&mut self, text: &str, until_ms: u64) {
         self.notice = Some((text.to_string(), until_ms));
+    }
+
+    /// Mostra la clau d'un canal desat o generada (ho crida el firmware).
+    pub fn show_channel_key(&mut self, index: u8, hex: &str) {
+        self.key_shown = hex.to_string();
+        self.editor.index = index;
+        self.screen = Screen::ChannelKeyShow(index);
     }
 
     pub fn toggle_lock(&mut self) {
@@ -310,7 +397,7 @@ impl Ui {
         match (self.screen.clone(), key) {
             (Screen::Home, Key::DownShort | Key::UpShort) => self.screen = Screen::Menu(0),
             (Screen::Home, Key::DownLong) => {
-                self.screen = Screen::Inbox(0);
+                self.screen = Screen::BustiaCanals(0);
                 return Action::LoadInbox;
             }
             (Screen::Home, Key::UpLong) => self.screen = Screen::Network(false),
@@ -319,8 +406,9 @@ impl Ui {
             (Screen::Menu(_), Key::UpLong) => self.screen = Screen::Home,
             (Screen::Menu(index), Key::DownLong) => {
                 self.screen = match MENU[index] {
-                    Entry::Inbox => { self.screen = Screen::Inbox(0); return Action::LoadInbox; }
+                    Entry::Inbox => { self.screen = Screen::BustiaCanals(0); return Action::LoadInbox; }
                     Entry::Peers => { self.screen = Screen::Peers(0); return Action::LoadPeers; }
+                    Entry::Channels => Screen::Channels(0),
                     Entry::Quick => Screen::Quick(0),
                     Entry::Network => Screen::Network(false),
                     Entry::Gps => Screen::Gps,
@@ -335,15 +423,40 @@ impl Ui {
                     Entry::Credits => Screen::Credits,
                 };
             }
-            (Screen::Inbox(index), Key::DownShort) => self.screen = Screen::Inbox(wrap(index, self.inbox.len(), true)),
-            (Screen::Inbox(index), Key::UpShort) => self.screen = Screen::Inbox(wrap(index, self.inbox.len(), false)),
-            (Screen::Inbox(_), Key::UpLong) => self.screen = Screen::Menu(menu_index(Entry::Inbox)),
+            // Submenú de la bústia: tria el canal i obre'n els missatges.
+            (Screen::BustiaCanals(index), Key::DownShort | Key::UpShort) => {
+                let forward = matches!(key, Key::DownShort);
+                let len = bustia_channels(status, &self.inbox_all).len();
+                self.screen = Screen::BustiaCanals(wrap(index, len, forward));
+            }
+            (Screen::BustiaCanals(_), Key::UpLong) => self.screen = Screen::Menu(menu_index(Entry::Inbox)),
+            (Screen::BustiaCanals(index), Key::DownLong) => {
+                let channels = bustia_channels(status, &self.inbox_all);
+                if let Some(&(channel, _)) = channels.get(index) {
+                    self.filter = Some(channel);
+                    self.apply_filter();
+                    self.screen = Screen::Inbox(0);
+                }
+            }
+            (Screen::Inbox(index), Key::DownShort | Key::UpShort) => {
+                let forward = matches!(key, Key::DownShort);
+                self.screen = Screen::Inbox(wrap(index, self.inbox.len(), forward));
+            }
+            (Screen::Inbox(_), Key::UpLong) => {
+                let index = self.filter_index(status);
+                self.screen = Screen::BustiaCanals(index);
+            }
             (Screen::Inbox(index), Key::DownLong) => {
                 if let Some(message) = self.inbox.get(index) {
                     self.screen = Screen::Read(index, 0);
                     if message.direction == Direction::Received && message.flags & crate::mailbox::FLAG_READ == 0 {
                         let key = message.key();
                         if let Some(message) = self.inbox.get_mut(index) { message.flags |= crate::mailbox::FLAG_READ; }
+                        // La marca també va a la llista completa: el filtre la
+                        // reconstrueix d'allí en tornar a obrir el canal.
+                        if let Some(message) = self.inbox_all.iter_mut().find(|candidate| candidate.key() == key) {
+                            message.flags |= crate::mailbox::FLAG_READ;
+                        }
                         return Action::MarkRead(key);
                     }
                 }
@@ -392,6 +505,111 @@ impl Ui {
                 return Action::AddCommunityChannel(index - 5),
             (Screen::RadioProfiles(index @ 0..=3), Key::DownLong) => return Action::SetRadioProfile(index),
             (Screen::RadioProfiles(_), Key::UpLong) => self.screen = Screen::Radio,
+            // Canals de la xarxa activa.
+            (Screen::Channels(index), Key::DownShort) => {
+                let slots = channel_slots(status.network);
+                self.screen = Screen::Channels(wrap(index, slots, true));
+            }
+            (Screen::Channels(index), Key::UpShort) => {
+                let slots = channel_slots(status.network);
+                self.screen = Screen::Channels(wrap(index, slots, false));
+            }
+            (Screen::Channels(_), Key::UpLong) => self.screen = Screen::Menu(menu_index(Entry::Channels)),
+            (Screen::Channels(index), Key::DownLong) => {
+                // El canal 0 de Meshtastic és el primari: el governa el perfil.
+                let editable = status.network != Network::Meshtastic || index > 0;
+                if editable {
+                    self.editor.index = index as u8;
+                    // Sense preomplir: si el nom acaba buit, es conserva l'actual
+                    // (preomplir + cancel·lar buida atrapava el nom per sempre).
+                    self.editor.typed.clear();
+                    self.editor.current = 0;
+                    self.editor.key_option = 0;
+                    self.screen = Screen::ChannelName(index as u8);
+                }
+            }
+            // Nom del canal: curta gira el caràcter, baix llarg l'accepta i
+            // avança; la ✓ acaba (sense nom nou, es conserva l'actual).
+            (Screen::ChannelName(_), Key::DownShort | Key::UpShort) => {
+                let forward = matches!(key, Key::DownShort);
+                self.editor.current = if forward {
+                    (self.editor.current + 1) % NAME_CHARS
+                } else {
+                    (self.editor.current + NAME_CHARS - 1) % NAME_CHARS
+                };
+            }
+            (Screen::ChannelName(index), Key::DownLong) => {
+                if name_char(self.editor.current) == '✓' {
+                    // Acabat: sense nom nou, es conserva l'actual si n'hi ha.
+                    if self.editor.typed.is_empty() {
+                        if let Some((_, name)) = status.channels.iter().find(|(slot, _)| *slot as usize == usize::from(index)) {
+                            for c in name.chars().take(11) {
+                                self.editor.typed.push(c);
+                            }
+                        }
+                    }
+                    self.screen = if self.editor.typed.is_empty() {
+                        Screen::Channels(usize::from(index))
+                    } else {
+                        Screen::ChannelKey(index)
+                    };
+                } else if self.editor.typed.len() < 11 {
+                    self.editor.typed.push(name_char(self.editor.current));
+                    self.editor.current = 0;
+                }
+            }
+            (Screen::ChannelName(index), Key::UpLong) => {
+                self.editor.typed.pop();
+                if self.editor.typed.is_empty() {
+                    self.screen = Screen::Channels(usize::from(index));
+                }
+            }
+            // Tria de clau.
+            (Screen::ChannelKey(_), Key::DownShort | Key::UpShort) => {
+                let forward = matches!(key, Key::DownShort);
+                self.editor.key_option = if forward {
+                    (self.editor.key_option + 1) % KEY_OPTIONS.len()
+                } else {
+                    (self.editor.key_option + KEY_OPTIONS.len() - 1) % KEY_OPTIONS.len()
+                };
+            }
+            (Screen::ChannelKey(index), Key::DownLong) => {
+                if self.editor.key_option == 0 {
+                    return Action::SaveChannel { network: status.network, index: index, name: self.editor.typed.clone(), hex: None };
+                }
+                self.editor.hex.clear();
+                self.editor.hex_current = 0;
+                self.screen = Screen::ChannelHex(index);
+            }
+            (Screen::ChannelKey(_), Key::UpLong) => self.screen = Screen::ChannelName(self.editor.index),
+            // Clau manual en nibles hex; la ✓ valida i desa.
+            (Screen::ChannelHex(_), Key::DownShort | Key::UpShort) => {
+                let forward = matches!(key, Key::DownShort);
+                self.editor.hex_current = if forward {
+                    (self.editor.hex_current + 1) % HEX_CHARS
+                } else {
+                    (self.editor.hex_current + HEX_CHARS - 1) % HEX_CHARS
+                };
+            }
+            (Screen::ChannelHex(index), Key::DownLong) => {
+                if hex_char(self.editor.hex_current) == '✓' {
+                    if key_hex_ok(status.network, self.editor.hex.len()) {
+                        return Action::SaveChannel { network: status.network, index: index,
+                            name: self.editor.typed.clone(), hex: Some(self.editor.hex.clone()) };
+                    }
+                } else if self.editor.hex.len() < 64 {
+                    self.editor.hex.push(hex_char(self.editor.hex_current));
+                    self.editor.hex_current = 0;
+                }
+            }
+            (Screen::ChannelHex(_), Key::UpLong) => {
+                self.editor.hex.pop();
+                if self.editor.hex.is_empty() {
+                    self.screen = Screen::ChannelKey(self.editor.index);
+                }
+            }
+            // Clau desada o generada: qualsevol tecla torna a la llista.
+            (Screen::ChannelKeyShow(index), _) => self.screen = Screen::Channels(usize::from(index)),
             (Screen::Gps, Key::DownLong) => return Action::SetGps(!status.gps.enabled),
             (Screen::Bluetooth(false), Key::DownLong) => self.screen = Screen::Bluetooth(true),
             (Screen::Bluetooth(true), Key::DownLong) => {
@@ -523,10 +741,27 @@ impl Ui {
                     line(frame, 4 + offset, text);
                 }
             }
-            Screen::Inbox(index) => draw_inbox(frame, status, &self.inbox, *index),
+            Screen::BustiaCanals(index) => {
+                let channels = bustia_channels(status, &self.inbox_all);
+                if channels.is_empty() {
+                    draw_info(frame, status, "Bústia", &[
+                        &format!("Cap missatge de {}.", network_name(status.network)),
+                        "",
+                        "Els textos rebuts i enviats es desen aquí",
+                        "i es conserven en reiniciar.",
+                    ], None);
+                } else {
+                    let labels: Vec<String> = channels.iter()
+                        .map(|(channel, count)| format!("{} · {}", bustia_label(status, *channel), count))
+                        .collect();
+                    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+                    draw_list(frame, status, "Bústia", &labels, *index, "obre", None);
+                }
+            }
+            Screen::Inbox(index) => draw_inbox(frame, status, &self.inbox, *index, self.filter),
             Screen::Read(index, page) => match self.inbox.get(*index) {
                 Some(message) => draw_message(frame, status, message, *page),
-                None => draw_inbox(frame, status, &self.inbox, 0),
+                None => draw_inbox(frame, status, &self.inbox, 0, self.filter),
             },
             Screen::Quick(index) => draw_list(frame, status, "Missatges ràpids", &QUICK, *index, "tria", None),
             Screen::QuickTarget(quick, target) => {
@@ -548,6 +783,70 @@ impl Ui {
             Screen::Radio => draw_radio(frame, status),
             Screen::RadioProfiles(index) => draw_info(frame, status, "Perfil de xarxa",
                 &[RADIO_PROFILES[*index], "", "Prem per triar un perfil", "Mantén premut per aplicar"], None),
+            Screen::Channels(index) => {
+                let slots = channel_slots(status.network);
+                let labels: Vec<String> = (0..slots).map(|slot| {
+                    status.channels.iter().find(|(c, _)| *c as usize == slot)
+                        .map_or_else(|| format!("{slot}: lliure"), |(_, name)| format!("{slot}: {name}"))
+                }).collect();
+                let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+                draw_list(frame, status, "Canals", &labels, *index, "detall", None);
+            }
+            Screen::ChannelName(index) => {
+                let shown: String = self.editor.typed.chars()
+                    .chain([name_char(self.editor.current)])
+                    .take(COLUMNS - 5).collect();
+                let title = format!("Canal {} · nom", index);
+                let name_line = format!("Nom: {shown}");
+                // Amb l'editor buit, recorda el nom actual (es conserva si
+                // s'acaba sense escriure'n cap).
+                let actual = if self.editor.typed.is_empty() {
+                    status.channels.iter().find(|(slot, _)| *slot as usize == usize::from(*index))
+                        .map_or_else(String::new, |(_, name)| format!("Actual: {name}"))
+                } else {
+                    String::new()
+                };
+                draw_info(frame, status, &title, &[
+                    name_line.as_str(), actual.as_str(),
+                    "Curt: caràcter · Baix llarg: accepta",
+                    "La ✓ acaba (dalt a l'inici)",
+                    "Dalt llarg: esborra / torna",
+                ], None);
+            }
+            Screen::ChannelKey(index) => {
+                let title = format!("Canal {} · clau", index);
+                draw_list(frame, status, &title, &KEY_OPTIONS, self.editor.key_option, "tria",
+                          Some(self.editor.typed.as_str()));
+            }
+            Screen::ChannelHex(index) => {
+                let tail: String = self.editor.hex.chars().rev().take(COLUMNS - 7).collect::<String>().chars().rev().collect();
+                let shown = format!("{tail}{}", hex_char(self.editor.hex_current));
+                let note = match status.network {
+                    Network::MeshCore => "32 nibles (16 bytes)",
+                    Network::Meshtastic => "32 o 64 nibles (16/32 B)",
+                };
+                let valid = key_hex_ok(status.network, self.editor.hex.len());
+                let title = format!("Canal {} · clau", index);
+                let key_line = format!("Clau: {shown}");
+                let count = format!("{} nibles escrits", self.editor.hex.len());
+                let warn = format!("! cal {note}");
+                draw_info(frame, status, &title, &[
+                    key_line.as_str(), "",
+                    if valid { count.as_str() } else { warn.as_str() },
+                    note,
+                    "Curt: nibble · Baix llarg: accepta",
+                    "La ✓ desa (dalt a l'inici)",
+                    "Dalt llarg: esborra / torna",
+                ], None);
+            }
+            Screen::ChannelKeyShow(index) => {
+                let lines: Vec<String> = wrap(&self.key_shown, COLUMNS);
+                let title = format!("Clau del canal {}", index);
+                let mut all: Vec<&str> = lines.iter().map(String::as_str).collect();
+                all.push("");
+                all.push("La clau completa va al registre sèrie.");
+                draw_info(frame, status, &title, &all, None);
+            }
             Screen::Battery => draw_battery(frame, status),
             Screen::Stats(confirm) => draw_stats(frame, status, *confirm),
             Screen::Bluetooth(confirm) => draw_bluetooth(frame, status, *confirm),
@@ -747,13 +1046,40 @@ fn status_mark(message: &Message) -> &'static str {
     }
 }
 
-fn draw_inbox(frame: &mut [u8], status: &Status, inbox: &[Message], selected: usize) {
-    header(frame, status, "Bústia");
+/// Canals amb missatges a la bústia (índex, quantitat); els directes al final.
+fn bustia_channels(status: &Status, inbox: &[Message]) -> Vec<(u8, usize)> {
+    let mut channels: Vec<u8> = Vec::new();
+    for message in inbox {
+        if !channels.contains(&message.channel) {
+            channels.push(message.channel);
+        }
+    }
+    // 0xff (directes) al final; la resta, en ordre índex.
+    channels.sort_by_key(|channel| (*channel == 0xff, *channel));
+    channels.into_iter().map(|channel| {
+        let count = inbox.iter().filter(|message| message.channel == channel).count();
+        (channel, count)
+    }).collect()
+}
+
+/// Etiqueta d'un canal al submenú de la bústia.
+fn bustia_label(status: &Status, channel: u8) -> String {
+    if channel == 0xff {
+        return "Directes".to_string();
+    }
+    let name = status.channels.iter().find(|(slot, _)| *slot == channel)
+        .map_or_else(|| format!("C{channel}"), |(_, name)| name.clone());
+    format!("Canal {channel}: {name}")
+}
+
+fn draw_inbox(frame: &mut [u8], status: &Status, inbox: &[Message], selected: usize, filter: Option<u8>) {
+    let title = match filter {
+        Some(channel) => format!("Bústia · {}", bustia_label(status, channel)),
+        None => "Bústia".to_string(),
+    };
+    header(frame, status, &title);
     if inbox.is_empty() {
-        line(frame, 0, &format!("Cap missatge de {}.", network_name(status.network)));
-        line(frame, 2, "Els textos rebuts i enviats");
-        line(frame, 3, "es desen aquí i es conserven");
-        line(frame, 4, "en reiniciar.");
+        line(frame, 0, "Cap missatge d'aquest canal.");
         footer(frame, None, true);
         return;
     }
@@ -800,6 +1126,17 @@ fn read_pages(message: &Message) -> usize {
     wrap(&message.text, COLUMNS).len().div_ceil(READ_TEXT_ROWS).max(1)
 }
 
+/// Etiqueta del canal d'un missatge de grup. Els directes porten 0xff i no
+/// tenen canal; sense nom conegut, el número ("C3").
+fn channel_tag(status: &Status, message: &Message) -> Option<String> {
+    if message.channel == 0xff {
+        return None;
+    }
+    Some(status.channels.iter()
+        .find(|(index, _)| *index == message.channel)
+        .map_or_else(|| format!("C{}", message.channel), |(_, name)| name.clone()))
+}
+
 pub fn protection_label(protection: Protection) -> &'static str {
     match protection {
         Protection::EndToEnd => "xifrat extrem a extrem",
@@ -827,8 +1164,14 @@ fn delivery_label(message: &Message) -> &'static str {
 fn draw_message(frame: &mut [u8], status: &Status, message: &Message, page: usize) {
     let title = if message.direction == Direction::Received { "Missatge rebut" } else { "Missatge enviat" };
     header(frame, status, title);
+    // El canal surt sempre: al primer plany si no hi ha remitent conegut
+    // (difusió), o a la línia de l'hora si el missatge ve d'un node.
+    let tag = channel_tag(status, message);
     let peer = if message.peer == u32::MAX {
-        format!("Canal {}", message.channel)
+        match &tag {
+            Some(tag) => format!("Canal {}: {tag}", message.channel),
+            None => "Difusió".into(),
+        }
     } else {
         format!("{} !{:08x}", if message.direction == Direction::Received { "De" } else { "A" }, message.peer)
     };
@@ -837,6 +1180,10 @@ fn draw_message(frame: &mut [u8], status: &Status, message: &Message, page: usiz
         (0, _) | (_, TimeSource::None) => "Hora: desconeguda".into(),
         (epoch, TimeSource::Sender) => format!("{} (hora del remitent)", crate::clock::short_date_time(epoch)),
         (epoch, _) => crate::clock::short_date_time(epoch),
+    };
+    let when = match (&tag, message.peer != u32::MAX) {
+        (Some(tag), true) => format!("{when} · {tag}"),
+        _ => when,
     };
     line(frame, 1, &when);
     let lines = wrap(&message.text, COLUMNS);
@@ -1154,7 +1501,8 @@ pub fn catalog(status: &Status, inbox: Vec<Message>, peers: Vec<Peer>) -> Vec<(&
     gps_off.gps.enabled = false;
     gps_off.gps.view = None;
     gps_off.gps.position = None;
-    let variants: [(&'static str, Screen, &Status); 7] = [
+    let variants: [(&'static str, Screen, &Status); 8] = [
+        ("35-submenú-bústia", Screen::BustiaCanals(0), status),
         ("28-perfils-radio", Screen::RadioProfiles(0), status),
         ("29-perfils-afegeix-canal", Screen::RadioProfiles(5), status),
         ("30-inici-meshcore", Screen::Home, &meshcore),
@@ -1232,7 +1580,7 @@ mod tests {
     fn mode_screen_applies_selection() {
         let status = sample_status();
         let mut ui = Ui::new();
-        for _ in 0..6 { ui.handle(Key::DownShort, &status); } // Menú → Mode (6a entrada).
+        for _ in 0..7 { ui.handle(Key::DownShort, &status); } // Menú → Mode (7a entrada, amb Canals al mig).
         ui.handle(Key::DownLong, &status);
         ui.handle(Key::DownShort, &status);
         ui.handle(Key::DownShort, &status);
@@ -1264,6 +1612,212 @@ mod tests {
         assert!(ui.is_home());
     }
 
+    /// Gira el caràcter actual fins a `target` i l'accepta (editor de nom).
+    fn type_name(ui: &mut Ui, status: &Status, target: char) {
+        let goal = (0..NAME_CHARS).find(|&i| name_char(i) == target).expect("caràcter al joc");
+        let forward = (goal + NAME_CHARS - ui.editor.current) % NAME_CHARS;
+        let backward = (ui.editor.current + NAME_CHARS - goal) % NAME_CHARS;
+        if forward <= backward {
+            for _ in 0..forward { ui.handle(Key::DownShort, status); }
+        } else {
+            for _ in 0..backward { ui.handle(Key::UpShort, status); }
+        }
+        assert_eq!(ui.handle(Key::DownLong, status), Action::None);
+    }
+
+    /// Escriu nibles hex a l'editor de clau manual.
+    fn type_hex(ui: &mut Ui, status: &Status, nibbles: &str) {
+        for target in nibbles.chars() {
+            let goal = (0..HEX_CHARS).find(|&i| hex_char(i) == target).expect("nibble vàlid");
+            let forward = (goal + HEX_CHARS - ui.editor.hex_current) % HEX_CHARS;
+            let backward = (ui.editor.hex_current + HEX_CHARS - goal) % HEX_CHARS;
+            if forward <= backward {
+                for _ in 0..forward { ui.handle(Key::DownShort, status); }
+            } else {
+                for _ in 0..backward { ui.handle(Key::UpShort, status); }
+            }
+            assert_eq!(ui.handle(Key::DownLong, status), Action::None);
+        }
+    }
+
+    /// Acaba el camp actual: després d'acceptar un caràcter el cursor queda
+    /// al principi, i un UpShort porta a la ✓.
+    fn finish_field(ui: &mut Ui, status: &Status) {
+        ui.handle(Key::UpShort, status);
+        ui.handle(Key::DownLong, status);
+    }
+
+    /// Del Home fins a la llista de canals (Menú → Canals).
+    fn open_channels(ui: &mut Ui, status: &Status) {
+        ui.handle(Key::DownShort, status); // Home → Menú
+        for _ in 0..3 { ui.handle(Key::DownShort, status); } // Canals (4a entrada)
+        assert_eq!(ui.handle(Key::DownLong, status), Action::None);
+    }
+
+    #[test]
+    fn channel_create_meshtastic_random_key() {
+        let mut status = sample_status();
+        status.channels = vec![(0, "LongFast".into()), (1, "Família".into())];
+        let mut ui = Ui::new();
+        open_channels(&mut ui, &status);
+        // El canal 0 és el primari: no s'edita.
+        assert_eq!(ui.handle(Key::DownLong, &status), Action::None);
+        for _ in 0..2 { ui.handle(Key::DownShort, &status); } // ranura 2 (lliure)
+        assert_eq!(ui.handle(Key::DownLong, &status), Action::None);
+        for c in "Test".chars() { type_name(&mut ui, &status, c); }
+        // La ✓ (dalt a l'inici) acaba el nom.
+        finish_field(&mut ui, &status);
+        // Clau aleatòria (opció 0 per defecte).
+        assert_eq!(ui.handle(Key::DownLong, &status),
+                   Action::SaveChannel { network: Network::Meshtastic, index: 2, name: "Test".into(), hex: None });
+    }
+
+    #[test]
+    fn channel_name_adopted_when_left_empty() {
+        let mut status = sample_status(); // ranura 1 = "Família"
+        let mut ui = Ui::new();
+        open_channels(&mut ui, &status);
+        ui.handle(Key::DownShort, &status); // ranura 1
+        assert_eq!(ui.handle(Key::DownLong, &status), Action::None);
+        // Acaba de seguida sense escriure res: es conserva el nom actual.
+        finish_field(&mut ui, &status);
+        assert_eq!(ui.editor.typed.as_str(), "Família");
+        assert_eq!(ui.handle(Key::DownLong, &status),
+                   Action::SaveChannel { network: Network::Meshtastic, index: 1, name: "Família".into(), hex: None });
+    }
+
+    #[test]
+    fn channel_edit_meshcore_manual_key() {
+        let mut status = sample_status();
+        status.network = Network::MeshCore;
+        status.channels = vec![(0, "Public".into()), (1, "Catalunya".into())];
+        let mut ui = Ui::new();
+        open_channels(&mut ui, &status);
+        // MeshCore: 4 ranures; dalt envolta cap a la 3.
+        assert_eq!(ui.handle(Key::UpShort, &status), Action::None);
+        for _ in 0..2 { ui.handle(Key::DownShort, &status); } // 3 → 0 → 1
+        assert_eq!(ui.handle(Key::DownLong, &status), Action::None); // ranura 1 ("Catalunya")
+        for c in "Pirineus".chars() { type_name(&mut ui, &status, c); }
+        finish_field(&mut ui, &status); // acaba el nom
+        // Clau manual (opció 1).
+        ui.handle(Key::DownShort, &status);
+        assert_eq!(ui.handle(Key::DownLong, &status), Action::None);
+        let key = "00112233445566778899aabbccddeeff";
+        type_hex(&mut ui, &status, key);
+        // La ✓ desa.
+        ui.handle(Key::UpShort, &status);
+        assert_eq!(ui.handle(Key::DownLong, &status),
+                   Action::SaveChannel { network: Network::MeshCore, index: 1, name: "Pirineus".into(), hex: Some(key.into()) });
+    }
+
+    #[test]
+    fn channel_hex_length_is_validated() {
+        let mut status = sample_status();
+        status.network = Network::MeshCore;
+        let mut ui = Ui::new();
+        open_channels(&mut ui, &status);
+        ui.handle(Key::DownLong, &status); // ranura 0 (MeshCore: editable)
+        type_name(&mut ui, &status, 'T');
+        finish_field(&mut ui, &status);
+        ui.handle(Key::DownShort, &status); // clau manual
+        assert_eq!(ui.handle(Key::DownLong, &status), Action::None);
+        type_hex(&mut ui, &status, "abcd");
+        // 4 nibles: MeshCore en vol 32 → la ✓ no desa.
+        finish_field(&mut ui, &status);
+        assert!(matches!(ui.screen, Screen::ChannelHex(0)));
+        // Torna enrere fins a buidar i cancel·la.
+        for _ in 0..4 { ui.handle(Key::UpLong, &status); }
+        assert!(matches!(ui.screen, Screen::ChannelKey(0)));
+    }
+
+    #[test]
+    fn channel_editor_backspace_and_cancel() {
+        let mut status = sample_status();
+        let mut ui = Ui::new();
+        open_channels(&mut ui, &status);
+        for _ in 0..2 { ui.handle(Key::DownShort, &status); } // ranura 2 (lliure)
+        assert_eq!(ui.handle(Key::DownLong, &status), Action::None);
+        type_name(&mut ui, &status, 'T');
+        type_name(&mut ui, &status, 'e');
+        assert_eq!(ui.editor.typed.as_str(), "Te");
+        ui.handle(Key::UpLong, &status); // esborra
+        assert_eq!(ui.editor.typed.as_str(), "T");
+        ui.handle(Key::UpLong, &status); // buida → torna a la llista
+        assert!(matches!(ui.screen, Screen::Channels(2)));
+    }
+
+    #[test]
+    fn bustia_opens_a_channel_submenu() {
+        let status = sample_status(); // Canals: LongFast (0) i Família (1).
+        let mut first = message("canal 1");
+        first.channel = 1;
+        let mut direct = message("directe");
+        direct.channel = 0xff;
+        let mut zero = message("canal 0");
+        zero.channel = 0;
+        let mut second_zero = message("canal 0, el dos");
+        second_zero.channel = 0;
+        let inbox = vec![first, direct, zero, second_zero];
+
+        // La llista: canals en ordre d'índex, directes al final, amb recompte.
+        assert_eq!(bustia_channels(&status, &inbox), [(0, 2), (1, 1), (0xff, 1)]);
+
+        let mut ui = Ui::new();
+        ui.set_inbox(inbox);
+        // Inici → llarg: al submenú.
+        assert_eq!(ui.handle(Key::DownLong, &status), Action::LoadInbox);
+        assert!(matches!(ui.screen, Screen::BustiaCanals(0)));
+
+        // Obre el canal 1 (segon de la llista): només els seus missatges.
+        ui.handle(Key::DownShort, &status);
+        assert_eq!(ui.handle(Key::DownLong, &status), Action::None);
+        assert!(matches!(ui.screen, Screen::Inbox(0)));
+        assert_eq!(ui.inbox.len(), 1);
+        assert_eq!(ui.inbox[0].text, "canal 1");
+
+        // Dalt llarg: torna al submenú, a la posició correcta.
+        ui.handle(Key::UpLong, &status);
+        assert!(matches!(ui.screen, Screen::BustiaCanals(1)));
+
+        // I els directes (l'últim de la llista).
+        ui.handle(Key::DownShort, &status);
+        ui.handle(Key::DownLong, &status);
+        assert_eq!(ui.inbox.len(), 1);
+        assert_eq!(ui.inbox[0].text, "directe");
+
+        // Es dibuixa sense pànic.
+        let mut frame = vec![0xff; WIDTH * WIDTH / 8];
+        ui.draw(&mut frame, &status, 0);
+    }
+
+    #[test]
+    fn channels_appear_in_the_mailbox() {
+        let status = sample_status(); // Canals: LongFast (0) i Família (1).
+        // L'etiqueta pura: grup → nom; canal desconegut → número; directe → cap.
+        let mut group = message("He arribat.");
+        assert_eq!(channel_tag(&status, &group), None, "un directe (0xff) no té canal");
+        group.channel = 1;
+        assert_eq!(channel_tag(&status, &group).as_deref(), Some("Família"));
+        group.channel = 5;
+        assert_eq!(channel_tag(&status, &group).as_deref(), Some("C5"), "canal sense nom conegut");
+
+        // Dibuix: la llista barreja grup i directe, i el detall cobreix els tres
+        // casos (grup amb remitent, difusió de canal i directe).
+        group.channel = 1;
+        let direct = message("Estic bé.");
+        let mut broadcast = message("Tot el món.");
+        broadcast.peer = u32::MAX;
+        broadcast.channel = 0;
+        let inbox = vec![group.clone(), direct.clone()];
+        let mut frame = vec![0xff; WIDTH * WIDTH / 8];
+        draw_inbox(&mut frame, &status, &inbox, 1, None);
+        for (message, page) in [(&group, 0), (&broadcast, 0), (&direct, 0)] {
+            let mut frame = vec![0xff; WIDTH * WIDTH / 8];
+            draw_message(&mut frame, &status, message, page);
+            assert!(frame.iter().any(|&byte| byte != 0xff));
+        }
+    }
+
     #[test]
     fn network_switch_and_back_navigation() {
         let status = sample_status();
@@ -1282,10 +1836,13 @@ mod tests {
         let mut ui = Ui::new();
         assert_eq!(ui.handle(Key::DownLong, &status), Action::LoadInbox);
         ui.set_inbox(vec![message("Hola! Què tal la l·lúdica excursió a Montjuïc? Ça va."), message("Segon")]);
+        // El submenú s'obre primer: un llarg tria el canal (aquí, directes).
+        assert_eq!(ui.handle(Key::DownLong, &status), Action::None);
         let action = ui.handle(Key::DownLong, &status);
         assert!(matches!(action, Action::MarkRead(_)));
         // Tornar a obrir el mateix no torna a marcar-lo.
         ui.handle(Key::UpLong, &status);
+        assert_eq!(ui.handle(Key::DownLong, &status), Action::None);
         assert_eq!(ui.handle(Key::DownLong, &status), Action::None);
         ui.toggle_lock();
         assert_eq!(ui.handle(Key::DownLong, &status), Action::None);

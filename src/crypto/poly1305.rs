@@ -21,7 +21,10 @@ impl Poly1305 {
 
     pub fn new(key: &[u8; KEY_SIZE]) -> Self {
 
-        let r0 = u32::from_le_bytes([key[0], key[1], key[2], key[3]]) & 0x0fff_fffc;
+        // Clamp de l'RFC 8439 §2.5.2: meitat alta del byte 3 (i dels bytes 7,
+        // 11 i 15) a zero, i bits baixos dels bytes 4, 8 i 12. El byte 0 NO es
+        // clampa (la màscara canònica és 0x0ffffffc0ffffffc0ffffffc0fffffff).
+        let r0 = u32::from_le_bytes([key[0], key[1], key[2], key[3]]) & 0x0fff_ffff;
         let r1 = u32::from_le_bytes([key[4], key[5], key[6], key[7]]) & 0x0fff_fffc;
         let r2 = u32::from_le_bytes([key[8], key[9], key[10], key[11]]) & 0x0fff_fffc;
         let r3 = u32::from_le_bytes([key[12], key[13], key[14], key[15]]) & 0x0fff_fffc;

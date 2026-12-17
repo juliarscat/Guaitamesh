@@ -737,6 +737,29 @@ fn run() -> DiagnosticResult {
                     let saved = active == Network::Meshtastic && thinknode_m5_owner::add_community_channel(index);
                     ui.notify(if saved { "Canal disponible" } else { "Canal no disponible" }, now_ms + 3000);
                 }
+                Action::SaveChannel { network, index, name, hex } => {
+                    // Clau manual (nibles hex) o aleatòria de 16 bytes.
+                    let key: Vec<u8> = match &hex {
+                        Some(h) => (0..h.len() / 2)
+                            .map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap_or(0)).collect(),
+                        None => (0..4).flat_map(|_| crate::rng::random_u32().to_le_bytes()).take(16).collect(),
+                    };
+                    let shown: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+                    let ok = match network {
+                        Network::Meshtastic => thinknode_m5_owner::set_channel(index, &name, &key),
+                        Network::MeshCore => match <[u8; 16]>::try_from(key.as_slice()) {
+                            Ok(clau) => thinknode_m5_meshcore::set_channel(index, &name, &clau),
+                            Err(_) => false,
+                        },
+                    };
+                    if ok {
+                        log!("GuaitaMesh 2.1 | canal {} de {}: «{}» desat (clau {})", index, label(network), name, shown);
+                        ui.show_channel_key(index, &shown);
+                    } else {
+                        log!("GuaitaMesh 2.1 | el canal {} de {}: «{}» no s'ha pogut desar", index, label(network), name);
+                        ui.notify("Canal no desat", now_ms + 3000);
+                    }
+                }
                 Action::Advert => {
                     let queued = active == Network::MeshCore && mode.transmits()
                         && thinknode_m5_meshcore::send_local_advert();

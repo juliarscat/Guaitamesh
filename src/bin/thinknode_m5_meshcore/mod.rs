@@ -829,6 +829,18 @@ pub fn send_channel_text(index: u8, text: &str) -> bool {
     true
 }
 
+/// Crea o edita un canal MeshCore des de la UI del dispositiu: nom (fins a
+/// 31 bytes) i clau de 16 bytes. Es desa a la NVS com qualsevol altre.
+pub fn set_channel(index: u8, name: &str, key: &[u8; 16]) -> bool {
+    let Ok(mut state) = ENGINE.lock() else { return false };
+    let Some(engine) = state.as_mut() else { return false };
+    if index >= companion::CHANNELS as u8 || name.len() > 32 { return false; }
+    let mut data = [0u8; 48];
+    data[..name.len()].copy_from_slice(name.as_bytes());
+    data[32..].copy_from_slice(key);
+    engine.config.set_channel(&mut engine.nvs, index, &data).is_ok()
+}
+
 /// Canals configurats (índex, nom).
 pub fn channel_names() -> Vec<(u8, String)> {
     let Ok(state) = ENGINE.lock() else { return Vec::new() };

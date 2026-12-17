@@ -31,7 +31,9 @@ impl Fe {
         h[6] = (load_4(&bytes[19..23]) >> 1) & 0x3ffffff;
         h[7] = (load_4(&bytes[22..26]) >> 3) & 0x1ffffff;
         h[8] = (load_4(&bytes[25..29]) >> 4) & 0x3ffffff;
-        h[9] = (load_3(&bytes[28..31]) >> 6) & 0x1ffffff;
+        // El formigó 9 cobreix els bits 230–254: cal el quart byte (la forma
+        // canònica usa load_4; amb load_3 el bit 248 ençà es perdia).
+        h[9] = (load_4(&bytes[28..32]) >> 6) & 0x1ffffff;
 
         Fe(h)
     }
@@ -217,10 +219,13 @@ impl Fe {
     }
 
 
-    fn mul121666(&self) -> Fe {
+    /// Multiplica per a24 = (A − 2)/4 = 121665, la constant de l'RFC 7748
+    /// per a curve25519. (No 121666: aquesta formulació del formigó du
+    /// z₂ = E·(AA + a24·E), i el numerador ja porta el «+2» del quadrat.)
+    fn mul_a24(&self) -> Fe {
         let mut h = [0i128; 10];
         for i in 0..10 {
-            h[i] = (self.0[i] as i128) * 121666;
+            h[i] = (self.0[i] as i128) * 121665;
         }
         carry_mul(h)
     }
@@ -393,7 +398,7 @@ pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
         x_3 = sum.square();
         z_3 = x_1.mul(&diff.square());
         x_2 = aa.mul(&bb);
-        z_2 = e.mul(&aa.add(&e.mul121666()));
+        z_2 = e.mul(&aa.add(&e.mul_a24()));
     }
 
     Fe::cswap(&mut x_2, &mut x_3, swap);
@@ -418,6 +423,32 @@ pub fn x25519_base(scalar: &[u8; 32]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Identitats bàsiques del cos (independents dels vectors RFC).
+    #[test]
+    fn field_identities_and_roundtrip() {
+        let u: [u8; 32] = [
+            0xe6, 0xdb, 0x68, 0x67, 0x58, 0x30, 0x30, 0xdb,
+            0x35, 0x94, 0xc1, 0xa4, 0x24, 0xb1, 0x5f, 0x7c,
+            0x72, 0x66, 0x24, 0xec, 0x26, 0xb3, 0x35, 0x3b,
+            0x10, 0xa9, 0x03, 0xa6, 0xd0, 0xab, 0x1c, 0x4c,
+        ];
+        // Round-trip de representació.
+        let f = Fe::from_bytes(&u);
+        assert_eq!(f.to_bytes(), u, "round-trip from/to bytes");
+        // Identitats bàsiques.
+        let one = Fe::one();
+        assert_eq!(f.mul(&one).to_bytes(), u, "mul per 1");
+        assert_eq!(f.square().to_bytes(), f.mul(&f).to_bytes(), "square == mul");
+        // Inversa: x · x⁻¹ = 1.
+        let inv = f.invert();
+        let prod = f.mul(&inv);
+        assert_eq!(prod.to_bytes(), [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "inversa");
+        // a24: 121665 · 1 = 121665.
+        let k = one.mul_a24();
+        assert_eq!(k.0[0], 121665, "mul_a24");
+    }
 
     #[test]
     fn test_rfc7748_vector1() {

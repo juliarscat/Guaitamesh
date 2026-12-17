@@ -707,76 +707,48 @@ fn sc_reduce(s: &[u8; 64]) -> [u8; 32] {
 }
 
 
-fn sc_reduce_limbs(a: &mut [i64; 24]) {
+/// Propaga els acudits d'esquerra a dreta: cada limb acaba a [0, 2^21).
+/// El desplaçament és aritmètic, així que els valors negatius també
+/// queden normalitzats (l'acudit pot ser −1).
+fn sc_carry_norm(a: &mut [i64; 24]) {
+    for j in 0..23 {
+        let carry = a[j] >> 21;
+        a[j] -= carry << 21;
+        a[j + 1] += carry;
+    }
+}
 
+/// Redueix 24 limbs en radix 2^21 mòdul l = 2^252 + f.
+///
+/// Cada limb i ≥ 12 pesa 2^(21i) = 2^252 · 2^(21(i−12)) ≡ −f · 2^(21(i−12)),
+/// amb f = l − 2^252 = 0x14def9dea2f79cd65812631a5cf5d3ed (sis limbs no
+/// nul·les en radix 2^21). Es plega de dalt a baix i, després de cada volta,
+/// es normalitzen els acudits: així `q` sempre queda fitat i els productes
+/// caben holgudament en i64. En acabar, tots els pesen ≥ 2^252 han desaparegut
+/// i el valor resultant és < 2^252 < l: ja reduït, sense subtracta condicional.
+fn sc_reduce_limbs(a: &mut [i64; 24]) {
+    const F: [i64; 6] = [0x15d3ed, 0x18d2e7, 0x160498, 0x0f39ac, 0x1dea2f, 0x0a6f7c];
 
     for i in (12..24).rev() {
         let q = a[i];
         if q == 0 { continue; }
-
-
-        let shift = i - 11;
-        a[shift + 0] -= q * 0x1cf5d3ed;
-        a[shift + 1] -= q * 0x009318d2;
-        a[shift + 2] -= q * 0x1de73596;
-        a[shift + 3] -= q * 0x1df3bd45;
-        a[shift + 4] -= q * 0x0000014d;
-
-        a[shift + 11] -= q * 0x00200000;
+        let base = i - 12;
+        for k in 0..6 {
+            a[base + k] -= q * F[k];
+        }
         a[i] = 0;
+        sc_carry_norm(a);
     }
 
-
-    for _ in 0..2 {
-        for i in 0..11 {
-            let carry = a[i] >> 21;
-            a[i] &= 0x1fffff;
-            a[i + 1] += carry;
+    // La normalització final pot deixar un residu petit a l'limb 12 (pes 2^252):
+    // una darrera volta el plega.
+    let q = a[12];
+    if q != 0 {
+        for k in 0..6 {
+            a[k] -= q * F[k];
         }
-
-        for i in 0..11 {
-            if a[i] < 0 {
-                a[i] += 0x200000;
-                a[i + 1] -= 1;
-            }
-        }
-    }
-
-
-    let mut borrow = 0i64;
-    let mut tmp = [0i64; 12];
-
-
-    tmp[0] = a[0] - 0x1cf5d3ed;
-    tmp[1] = a[1] - 0x009318d2;
-    tmp[2] = a[2] - 0x1de73596;
-    tmp[3] = a[3] - 0x1df3bd45;
-    tmp[4] = a[4] - 0x0000014d;
-    tmp[5] = a[5];
-    tmp[6] = a[6];
-    tmp[7] = a[7];
-    tmp[8] = a[8];
-    tmp[9] = a[9];
-    tmp[10] = a[10];
-    tmp[11] = a[11] - 0x00200000;
-
-
-    for i in 0..11 {
-        tmp[i] += borrow;
-        borrow = tmp[i] >> 63;
-        if tmp[i] < 0 {
-            tmp[i] += 0x200000;
-            borrow = -1;
-        } else {
-            borrow = 0;
-        }
-    }
-    tmp[11] += borrow;
-
-
-    let mask = !(tmp[11] >> 63);
-    for i in 0..12 {
-        a[i] = (a[i] & !mask) | (tmp[i] & mask);
+        a[12] = 0;
+        sc_carry_norm(a);
     }
 }
 
@@ -1103,6 +1075,20 @@ mod tests {
 
         let signature = Ed25519::sign(&private_key, message);
         assert!(Ed25519::verify(&public_key, message, &signature));
+
+        // Vector 1 de l'RFC 8032 §7.1: la signatura ha de quadar byte a byte
+        // amb la referència (no només round-trip).
+        let expected = [
+            0xe5, 0x56, 0x43, 0x00, 0xc3, 0x60, 0xac, 0x72,
+            0x90, 0x86, 0xe2, 0xcc, 0x80, 0x6e, 0x82, 0x8a,
+            0x84, 0x87, 0x7f, 0x1e, 0xb8, 0xe5, 0xd9, 0x74,
+            0xd8, 0x73, 0xe0, 0x65, 0x22, 0x49, 0x01, 0x55,
+            0x5f, 0xb8, 0x82, 0x15, 0x90, 0xa3, 0x3b, 0xac,
+            0xc6, 0x1e, 0x39, 0x70, 0x1c, 0xf9, 0xb4, 0x6b,
+            0xd2, 0x5b, 0xf5, 0xf0, 0x59, 0x5b, 0xbe, 0x24,
+            0x65, 0x51, 0x41, 0x43, 0x8e, 0x7a, 0x10, 0x0b,
+        ];
+        assert_eq!(signature.0, expected, "la signatura no és la de l'RFC 8032");
     }
 
     #[test]
@@ -1121,5 +1107,19 @@ mod tests {
 
 
         assert!(!Ed25519::verify(&public_key, b"wrong message", &signature));
+
+        // Coneixement conegut: la signatura d'OpenSSL per a aquesta clau i
+        // aquest missatge (evita round-trips autoconsistentment erronis).
+        let expected = [
+            0xdb, 0x64, 0x3c, 0x5e, 0xdf, 0x42, 0xc9, 0x82,
+            0x7f, 0x9f, 0xbb, 0xc1, 0xe9, 0x2f, 0xda, 0x10,
+            0x30, 0xdf, 0x14, 0x02, 0x15, 0xd0, 0x92, 0x68,
+            0xa8, 0x29, 0x7e, 0xb5, 0x86, 0x8b, 0x0d, 0xd3,
+            0x2a, 0xfa, 0x86, 0xc8, 0xd1, 0xef, 0xe8, 0xe2,
+            0xe5, 0x32, 0x56, 0x87, 0x2f, 0xf7, 0x5c, 0x3f,
+            0x2b, 0xff, 0xae, 0x67, 0x9d, 0xc1, 0xee, 0xc9,
+            0x8e, 0xb1, 0xa8, 0x87, 0xce, 0x24, 0xb5, 0x0f,
+        ];
+        assert_eq!(signature.0, expected);
     }
 }

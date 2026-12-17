@@ -467,6 +467,28 @@ pub fn add_community_channel(option: usize) -> bool {
     true
 }
 
+/// Crea o edita un canal secundari de Meshtastic des de la UI del dispositiu.
+/// La ranura 0 és la primària (la governa el perfil) i no s'hi pot tocar. La
+/// clau fa les longituds que accepta l'app: 0, 1 (àlies), 16 o 32 bytes.
+#[cfg(feature = "thinknode-m5-v2")]
+pub fn set_channel(index: u8, name: &str, psk: &[u8]) -> bool {
+    if index == 0 || usize::from(index) >= CHANNEL_SLOTS { return false; }
+    if !matches!(psk.len(), 0 | 1 | 16 | 32) { return false; }
+    let Ok(name) = name.try_into() else { return false };
+    let Some(psk) = heapless::Vec::from_slice(psk).ok() else { return false };
+    let Ok(mut state) = SETTINGS.lock() else { return false };
+    let Some(state) = state.as_mut() else { return false };
+    let mut next = state.channels.clone();
+    next[usize::from(index)] = PhoneChannel { index, role: 2, name, psk };
+    if state.check_hashes(&next, state.lora.profile).is_err()
+        || state.nvs.set_blob(&format!("ch{index}-v1"), &next[usize::from(index)].encode()).is_err() {
+        return false;
+    }
+    state.channels = next;
+    state.revision = state.revision.wrapping_add(1);
+    true
+}
+
 pub fn profile() -> Profile {
     lora().profile
 }

@@ -208,6 +208,16 @@ where
         self.configure(&self.config.clone())
     }
 
+    /// Initialize for a Cap LoRa-1262 (Cardputer ADV): subbanda EU 863–870 MHz,
+    /// TCXO extern amb el voltatge com a paràmetre i calibratge d'imatge EU.
+    pub fn init_eu(&mut self, config: &RadioConfig, tcxo: u8) -> Result<(), RadioError> {
+        if !(863_000_000..=870_000_000).contains(&config.frequency) {
+            return Err(RadioError::InvalidConfig);
+        }
+        self.init_hardware(tcxo, [0xd7, 0xdb])?;
+        self.configure_inner(config, true)
+    }
+
     /// Initialize the ThinkNode M5 EU-band receive-only diagnostic.
     pub fn init_m5_eu_rx(&mut self, config: &RadioConfig) -> Result<(), RadioError> {
         if !(863_000_000..=870_000_000).contains(&config.frequency) {
