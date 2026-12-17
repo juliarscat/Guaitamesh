@@ -63,8 +63,17 @@ pub fn serial_from_radio() -> Option<std::vec::Vec<u8>> {
     (length > 0).then(|| output[..length].to_vec())
 }
 
+type AppKey = (store::Network, store::Direction, u32, u32);
+
+struct PhoneItem {
+    session: u32,
+    frame: api::Frame,
+    /// Clau de bústia, si aquest paquet és un text que cal no repetir.
+    key: Option<AppKey>,
+}
+
 struct Phone {
-    queue: Deque<(u32, api::Frame), PHONE_SLOTS>,
+    queue: Deque<PhoneItem, PHONE_SLOTS>,
 }
 
 static PHONE: Mutex<Phone> = Mutex::new(Phone { queue: Deque::new() });
@@ -123,18 +132,99 @@ fn notify() {
     unsafe { guaitamesh_ble_notify_tx_status() };
 }
 
-/// Encua una trama per a l'app de la sessió BLE indicada.
+/// Encua una trama per a l'app de la sessió indicada.
 fn push_phone(session: u32, frame: api::Frame) -> bool {
+    push_phone_keyed(session, frame, None)
+}
+
+/// Com `push_phone`, i reserva el text perquè la bústia no l'enviï un altre cop
+/// mentre és a la cua. Si la cua és plena es descarta el més antic.
+fn push_phone_keyed(session: u32, frame: api::Frame, key: Option<AppKey>) -> bool {
     if session == 0 {
         return false;
     }
-    PHONE.lock().is_ok_and(|mut phone| {
-        if phone.queue.is_full() {
-            // L'app no llegeix: es descarta el més antic per no perdre l'actual.
-            phone.queue.pop_front();
+    if let Some(key) = key {
+        if !store::queue_for_app(key) {
+            return false;
         }
-        phone.queue.push_back((session, frame)).is_ok()
-    })
+    }
+    let queued = PHONE.lock().ok().and_then(|mut phone| {
+        let mut evicted = None;
+        if phone.queue.is_full() {
+            evicted = phone.queue.pop_front().and_then(|item| item.key);
+        }
+        let ok = phone.queue.push_back(PhoneItem { session, frame, key }).is_ok();
+        Some((ok, evicted))
+    });
+    let Some((ok, evicted)) = queued else {
+        if let Some(key) = key { store::release_queued(key); }
+        return false;
+    };
+    if let Some(evicted) = evicted {
+        store::release_queued(evicted);
+    }
+    if !ok {
+        if let Some(key) = key { store::release_queued(key); }
+    }
+    ok
+}
+
+fn phone_full() -> bool {
+    PHONE.lock().is_ok_and(|phone| phone.queue.is_full())
+}
+
+/// Passa a l'app els textos de la bústia que encara no hi han arribat.
+/// El bucle principal ja ha fet `store::flush`. Se n'encuen pocs cada volta:
+/// la cua cap a l'app només té 8 forats.
+pub fn deliver_mailbox() {
+    store::prune_app_holds();
+    let session = session();
+    if session == 0 || phone_full() {
+        return;
+    }
+    let Some(local) = RADIO.lock().ok().and_then(|radio| radio.as_ref().map(|radio| radio.local)) else { return };
+    let mut sent = 0u32;
+    while !phone_full() {
+        let Some(message) = store::oldest_for_app(store::Network::Meshtastic, None) else { break };
+        let key = message.key();
+        let Some(frame) = mailbox_frame(&message, local) else {
+            let _ = store::commit_app(key);
+            log!("GuaitaMesh 2.1 | bústia: text massa llarg per a l'app, id={:08x}", message.id);
+            continue;
+        };
+        if !push_phone_keyed(session, frame, Some(key)) {
+            break;
+        }
+        sent += 1;
+    }
+    if sent != 0 {
+        log!("GuaitaMesh 2.1 | bústia → app | {sent} missatges Meshtastic");
+        notify();
+    }
+}
+
+fn mailbox_frame(message: &store::Message, local: u32) -> Option<api::Frame> {
+    let received = message.direction == store::Direction::Received;
+    let other = message.peer;
+    let (from, to) = if received {
+        let to = if message.channel == 0xff { local } else { BROADCAST };
+        (other, to)
+    } else {
+        (local, other)
+    };
+    let channel = if message.channel == 0xff { 0 } else { message.channel };
+    let text = crate::mailbox::truncate(&message.text, 180);
+    let data = api::data_bytes(port::TEXT, text.as_bytes(), false, 0)?;
+    let meta = RxMeta {
+        from, to, id: message.id, channel,
+        hop_start: message.hops.unwrap_or(0),
+        rx_time: message.timestamp,
+        snr: message.snr.unwrap_or(0),
+        rssi: message.rssi.unwrap_or(0),
+        pki_key: (message.protection == store::Protection::EndToEnd).then(|| owner::peer_key(other)).flatten(),
+        ..RxMeta::default()
+    };
+    api::packet_to_phone(&meta, &data)
 }
 
 fn free_slots() -> u32 {
@@ -282,7 +372,7 @@ fn to_radio(bytes: &[u8], node: u32, session: u32) -> bool {
                     let (time_source, timestamp) = store::now();
                     store::record(store::Message {
                         network: store::Network::Meshtastic, direction: store::Direction::Sent,
-                        flags: crate::mailbox::FLAG_READ,
+                        flags: crate::mailbox::FLAG_READ | crate::mailbox::FLAG_APP,
                         protection: if packet.to != BROADCAST { store::Protection::EndToEnd } else { owner::channel_protection(packet.channel) },
                         delivery: store::Delivery::Pending, id, peer: packet.to, channel: packet.channel,
                         hops: None, rssi: None, snr: None, time_source, timestamp,
@@ -317,17 +407,30 @@ unsafe extern "C" fn guaitamesh_mt_to_radio(bytes: *const u8, len: usize, node: 
 #[no_mangle]
 unsafe extern "C" fn guaitamesh_mt_from_radio(session: u32, output: *mut u8, capacity: usize) -> usize {
     let Ok(mut phone) = PHONE.lock() else { return 0 };
-    while phone.queue.front().is_some_and(|(origin, _)| *origin != session) {
-        phone.queue.pop_front();
+    let mut released = heapless::Vec::<AppKey, PHONE_SLOTS>::new();
+    while phone.queue.front().is_some_and(|item| item.session != session) {
+        if let Some(key) = phone.queue.pop_front().and_then(|item| item.key) {
+            let _ = released.push(key);
+        }
     }
-    let Some((_, frame)) = phone.queue.front() else { return 0 };
-    if frame.len() > capacity {
-        phone.queue.pop_front();
+    let Some(item) = phone.queue.front() else {
+        drop(phone);
+        for key in released { store::release_queued(key); }
+        return 0;
+    };
+    if item.frame.len() > capacity {
+        let key = phone.queue.pop_front().and_then(|item| item.key);
+        drop(phone);
+        for key in released { store::release_queued(key); }
+        if let Some(key) = key { store::release_queued(key); }
         return 0;
     }
-    let len = frame.len();
-    unsafe { std::ptr::copy_nonoverlapping(frame.as_ptr(), output, len) };
-    phone.queue.pop_front();
+    let len = item.frame.len();
+    unsafe { std::ptr::copy_nonoverlapping(item.frame.as_ptr(), output, len) };
+    let key = phone.queue.pop_front().and_then(|item| item.key);
+    drop(phone);
+    for key in released { store::release_queued(key); }
+    if let Some(key) = key { let _ = store::commit_app(key); }
     len
 }
 
@@ -336,6 +439,8 @@ extern "C" fn guaitamesh_mt_cancel() {
     if let Ok(mut phone) = PHONE.lock() {
         phone.queue.clear();
     }
+    // El que era a la cua no s'ha lliurat. El que l'app ja havia llegit es queda marcat.
+    store::release_queued_network(store::Network::Meshtastic);
     owner::cancel_session();
 }
 
@@ -641,8 +746,11 @@ pub fn on_rx(data: &[u8], rssi: i16, snr: i8) -> RxOutcome {
         }
     }
     let to_phone: &[u8] = traced.as_deref().unwrap_or(&plaintext);
+    let app_key = (view.port == port::TEXT).then_some((
+        store::Network::Meshtastic, store::Direction::Received, packet.from, packet.id,
+    ));
     if let Some(frame) = api::packet_to_phone(&meta, to_phone) {
-        if push_phone(session, frame) {
+        if push_phone_keyed(session, frame, app_key) {
             changed = true;
             log!("GuaitaMesh P8 | Meshtastic rebut → app | port={} | {}", view.port,
                      if for_us { "directe" } else { "difusió" });
@@ -739,7 +847,8 @@ pub fn send_channel_text(channel: u8, text: &str) -> Result<u32, u32> {
     });
     let meta = RxMeta { from: radio.local, to: BROADCAST, id, channel, rx_time: owner::epoch(), ..RxMeta::default() };
     let session = session();
-    let pushed = api::packet_to_phone(&meta, &data).is_some_and(|frame| push_phone(session, frame));
+    let key = (store::Network::Meshtastic, store::Direction::Sent, BROADCAST, id);
+    let pushed = api::packet_to_phone(&meta, &data).is_some_and(|frame| push_phone_keyed(session, frame, Some(key)));
     drop(guard);
     if pushed { notify(); }
     Ok(id)
@@ -764,7 +873,8 @@ pub fn send_direct_text(to: u32, text: &str) -> Result<u32, u32> {
     });
     let meta = RxMeta { from: radio.local, to, id, rx_time: owner::epoch(), pki_key: owner::peer_key(to), ..RxMeta::default() };
     let session = session();
-    let pushed = api::packet_to_phone(&meta, &data).is_some_and(|frame| push_phone(session, frame));
+    let key = (store::Network::Meshtastic, store::Direction::Sent, to, id);
+    let pushed = api::packet_to_phone(&meta, &data).is_some_and(|frame| push_phone_keyed(session, frame, Some(key)));
     drop(guard);
     if pushed { notify(); }
     log!("GuaitaMesh 2.1 | directe PKI des del dispositiu a la cua | !{to:08x}");

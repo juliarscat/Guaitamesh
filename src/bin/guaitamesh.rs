@@ -529,6 +529,8 @@ fn run() -> DiagnosticResult {
             dirty = true;
         }
         thinknode_m5_store::flush();
+        thinknode_m5_mt::deliver_mailbox();
+        thinknode_m5_meshcore::announce_backlog();
         let was_serial = serial.active();
         serial.poll(active, mesh_node);
         if serial.active() != was_serial { dirty = true; }

@@ -6,7 +6,7 @@
 //! s'escriu la flash des d'un callback Bluetooth amb la pila justa.
 
 pub use crate::mailbox::{Counts, Delivery, Direction, Message, Network, Protection, TimeSource};
-use crate::mailbox::{Mailbox, DEFAULT_LIMIT};
+use crate::mailbox::{Mailbox, DEFAULT_LIMIT, FLAG_APP};
 use crate::record_store::{Error, Flash, SECTOR};
 use std::sync::Mutex;
 
@@ -64,6 +64,30 @@ enum Operation {
     Delivery((Network, Direction, u32, u32), Delivery),
     Read(Network),
     MarkRead((Network, Direction, u32, u32)),
+    MarkApp((Network, Direction, u32, u32)),
+}
+
+type Key = (Network, Direction, u32, u32);
+
+/// Reserva d'un missatge que l'app encara no ha confirmat a la bústia.
+/// `Queued`: és a la cua de l'app. `Handed`: l'app ja l'ha llegit i la marca
+/// encara no s'ha escrit. Així un mateix text no surt dues vegades.
+#[derive(Clone, Copy)]
+enum Hold {
+    Queued,
+    Handed,
+}
+
+struct Held {
+    key: Key,
+    state: Hold,
+}
+
+const HELD_CAP: usize = 32;
+static HELD: Mutex<heapless::Vec<Held, HELD_CAP>> = Mutex::new(heapless::Vec::new());
+
+fn held_state(key: Key) -> Option<Hold> {
+    HELD.lock().ok().and_then(|held| held.iter().find(|item| item.key == key).map(|item| item.state))
 }
 
 static MAILBOX: Mutex<Option<Mailbox<Partition>>> = Mutex::new(None);
@@ -123,6 +147,97 @@ pub fn mark_read(key: (Network, Direction, u32, u32)) {
     enqueue(Operation::MarkRead(key));
 }
 
+/// Reserva la clau mentre el missatge és a la cua de l'app.
+/// `false` si ja n'hi ha 32 de reservades: qui crida ha d'esperar al següent cicle.
+pub fn queue_for_app(key: Key) -> bool {
+    let Ok(mut held) = HELD.lock() else { return false };
+    if held.iter().any(|item| item.key == key) {
+        return true;
+    }
+    held.push(Held { key, state: Hold::Queued }).is_ok()
+}
+
+/// L'app ja ha rebut el missatge. La marca es desa al cicle principal.
+pub fn commit_app(key: Key) -> bool {
+    let Ok(mut held) = HELD.lock() else { return false };
+    if let Some(item) = held.iter_mut().find(|item| item.key == key) {
+        item.state = Hold::Handed;
+    } else if held.push(Held { key, state: Hold::Handed }).is_err() {
+        return false;
+    }
+    drop(held);
+    enqueue(Operation::MarkApp(key));
+    true
+}
+
+/// Treu una reserva que l'app no ha arribat a llegir (cua plena o desconnexió).
+pub fn release_queued(key: Key) {
+    let Ok(mut held) = HELD.lock() else { return };
+    if let Some(index) = held.iter().position(|item| item.key == key && matches!(item.state, Hold::Queued)) {
+        held.remove(index);
+    }
+}
+
+/// Allibera les reserves encara no lliurades d'una xarxa.
+pub fn release_queued_network(network: Network) {
+    let Ok(mut held) = HELD.lock() else { return };
+    let mut index = 0;
+    while index < held.len() {
+        if held[index].key.0 == network && matches!(held[index].state, Hold::Queued) {
+            held.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+}
+
+/// Quan la marca ja és a la bústia, la reserva ja no cal.
+pub fn prune_app_holds() {
+    let handed: heapless::Vec<Key, HELD_CAP> = HELD.lock().ok().and_then(|held| {
+        let mut keys = heapless::Vec::new();
+        for item in held.iter().filter(|item| matches!(item.state, Hold::Handed)) {
+            keys.push(item.key).ok()?;
+        }
+        Some(keys)
+    }).unwrap_or_default();
+    if handed.is_empty() {
+        return;
+    }
+    let Ok(slot) = MAILBOX.lock() else { return };
+    let Some(mailbox) = slot.as_ref() else { return };
+    let mut done = heapless::Vec::<Key, HELD_CAP>::new();
+    for key in handed {
+        if mailbox.flags_of(key).is_some_and(|flags| flags & FLAG_APP != 0) {
+            let _ = done.push(key);
+        }
+    }
+    drop(slot);
+    let Ok(mut held) = HELD.lock() else { return };
+    let mut index = 0;
+    while index < held.len() {
+        if done.iter().any(|key| *key == held[index].key) {
+            held.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+}
+
+/// El missatge més antic que l'app encara no té, o `None`.
+pub fn oldest_for_app(network: Network, direction: Option<Direction>) -> Option<Message> {
+    let skip: heapless::Vec<Key, HELD_CAP> = HELD.lock().ok().and_then(|held| {
+        let mut keys = heapless::Vec::new();
+        for item in held.iter() {
+            keys.push(item.key).ok()?;
+        }
+        Some(keys)
+    }).unwrap_or_default();
+    let mut slot = MAILBOX.lock().ok()?;
+    let mailbox = slot.as_mut()?;
+    let entry = *mailbox.next_for_app(network, direction, &skip)?;
+    mailbox.load(&entry)
+}
+
 /// Els `limit` missatges més recents d'una xarxa (per a la pantalla). Abans
 /// s'escriuen les operacions pendents perquè la llista sigui actual.
 pub fn recent(network: Network, limit: usize) -> Vec<Message> {
@@ -156,10 +271,20 @@ pub fn flush() {
         let Some(operation) = QUEUE.lock().ok().and_then(|mut queue| queue.pop_front()) else { return };
         let Ok(mut slot) = MAILBOX.lock() else { return };
         let Some(mailbox) = slot.as_mut() else { continue };
+        let handed = match &operation {
+            Operation::Record(message) => matches!(held_state(message.key()), Some(Hold::Handed)),
+            _ => false,
+        };
         let result = match operation {
-            Operation::Record(message) => mailbox.record(&message).map(|_| ()),
+            Operation::Record(mut message) => {
+                // La marca pot haver-se encuat abans que el missatge (l'app l'ha
+                // llegit al mateix cicle). Es desa ja lliurada.
+                if handed { message.flags |= FLAG_APP; }
+                mailbox.record(&message).map(|_| ())
+            }
             Operation::Delivery(key, state) => mailbox.set_delivery(key, state).map(|_| ()),
             Operation::MarkRead(key) => mailbox.set_flag(key, crate::mailbox::FLAG_READ, true).map(|_| ()),
+            Operation::MarkApp(key) => mailbox.set_flag(key, FLAG_APP, true).map(|_| ()),
             Operation::Read(network) => {
                 let keys: Vec<_> = mailbox.list(network)
                     .filter(|entry| entry.key.1 == Direction::Received && entry.flags & crate::mailbox::FLAG_READ == 0)

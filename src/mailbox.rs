@@ -110,6 +110,8 @@ impl Protection {
 pub const FLAG_READ: u8 = 1;
 pub const FLAG_FAVOURITE: u8 = 2;
 pub const FLAG_DELETED: u8 = 4;
+/// Ja s'ha lliurat a l'app. No fixa el missatge: es pot reciclar com qualsevol altre.
+pub const FLAG_APP: u8 = 8;
 
 /// D'on ve l'hora del missatge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -448,6 +450,22 @@ impl<F: Flash> Mailbox<F> {
         counts
     }
 
+    /// El missatge més antic que l'app encara no ha rebut.
+    /// `skip` són claus ja reservades (a la cua, o pendents de desar la marca).
+    pub fn next_for_app(&self, network: Network, direction: Option<Direction>,
+                        skip: &[(Network, Direction, u32, u32)]) -> Option<&Entry> {
+        self.entries.iter().find(|entry| {
+            entry.key.0 == network
+                && direction.is_none_or(|wanted| entry.key.1 == wanted)
+                && entry.flags & (FLAG_APP | FLAG_DELETED) == 0
+                && !skip.contains(&entry.key)
+        })
+    }
+
+    pub fn flags_of(&self, key: (Network, Direction, u32, u32)) -> Option<u8> {
+        self.entries.iter().find(|entry| entry.key == key).map(|entry| entry.flags)
+    }
+
     /// Entrades d'una xarxa, de la més nova a la més antiga.
     pub fn list(&self, network: Network) -> impl Iterator<Item = &Entry> {
         self.entries.iter().rev().filter(move |entry| entry.key.0 == network)
@@ -503,6 +521,7 @@ mod tests {
         mailbox.record(&sent).unwrap();
         mailbox.set_delivery(sent.key(), Delivery::Acknowledged).unwrap();
         mailbox.set_flag(message(Network::Meshtastic, 1, "").key(), FLAG_READ, true).unwrap();
+        mailbox.set_flag(message(Network::Meshtastic, 1, "").key(), FLAG_APP, true).unwrap();
 
         let mut mailbox = Mailbox::open(mailbox.into_flash(), DEFAULT_LIMIT).unwrap();
         assert_eq!(mailbox.counts(Network::Meshtastic), Counts { total: 2, unread: 0, favourites: 0 });
@@ -510,6 +529,12 @@ mod tests {
         let newest = *mailbox.list(Network::Meshtastic).next().unwrap();
         let loaded = mailbox.load(&newest).unwrap();
         assert_eq!((loaded.text.as_str(), loaded.delivery), ("rebut", Delivery::Acknowledged));
+        // El rebut ja s'havia lliurat a l'app: no es torna a oferir. L'enviat, sí.
+        assert!(mailbox.next_for_app(Network::Meshtastic, Some(Direction::Received), &[]).is_none());
+        let pending = mailbox.next_for_app(Network::Meshtastic, None, &[]).unwrap();
+        assert_eq!(pending.key, sent.key());
+        let received = mailbox.list(Network::Meshtastic).find(|entry| entry.key.1 == Direction::Received).unwrap().key;
+        assert_eq!(mailbox.flags_of(received).unwrap() & FLAG_APP, FLAG_APP);
         // Encara és un duplicat després de reobrir.
         assert!(!mailbox.record(&message(Network::Meshtastic, 1, "hola")).unwrap());
     }
@@ -545,6 +570,28 @@ mod tests {
         assert_eq!(mailbox.counts(Network::Meshtastic).total, 0);
         let mailbox = Mailbox::open(mailbox.into_flash(), DEFAULT_LIMIT).unwrap();
         assert_eq!(mailbox.counts(Network::Meshtastic).total, 0);
+    }
+
+    #[test]
+    fn app_delivery_offers_oldest_first_and_does_not_pin() {
+        let mut mailbox = Mailbox::open(RamFlash::new(4), 2).unwrap();
+        mailbox.record(&message(Network::Meshtastic, 1, "antic")).unwrap();
+        mailbox.record(&message(Network::Meshtastic, 2, "nou")).unwrap();
+        let oldest = mailbox.next_for_app(Network::Meshtastic, None, &[]).unwrap().key;
+        assert_eq!(oldest.3, 1);
+        assert_eq!(mailbox.next_for_app(Network::Meshtastic, None, &[oldest]).unwrap().key.3, 2);
+        mailbox.set_flag(oldest, FLAG_READ, true).unwrap();
+        mailbox.set_flag(oldest, FLAG_APP, true).unwrap();
+        assert_eq!(mailbox.next_for_app(Network::Meshtastic, None, &[]).unwrap().key.3, 2);
+        for id in 3..40u32 {
+            let mut filler = message(Network::Meshtastic, id, "x");
+            filler.flags = FLAG_READ | FLAG_APP;
+            mailbox.record(&filler).unwrap();
+        }
+        let kept: Vec<u32> = mailbox.list(Network::Meshtastic).map(|entry| entry.key.3).collect();
+        assert!(!kept.contains(&1), "lliurat a l'app i llegit: es pot reciclar");
+        assert!(kept.contains(&2));
+        assert!(kept.len() <= 2);
     }
 
     #[test]

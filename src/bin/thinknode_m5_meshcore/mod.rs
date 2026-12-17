@@ -16,8 +16,17 @@ type Push = heapless::Vec<u8, 40>;
 const TX_SLOTS: usize = 6;
 
 enum Waiting {
-    Channel { index: u8, timestamp: u32, snr: i8, path: u8, text: heapless::String<160> },
-    Direct { prefix: [u8; 6], path_len: u8, txt_type: u8, timestamp: u32, snr: i8, text: heapless::String<160> },
+    Channel { index: u8, timestamp: u32, snr: i8, path: u8, text: heapless::String<160>, id: u32 },
+    Direct { prefix: [u8; 6], path_len: u8, txt_type: u8, timestamp: u32, snr: i8, text: heapless::String<160>, id: u32, peer: u32 },
+}
+
+impl Waiting {
+    fn app_key(&self) -> (store::Network, store::Direction, u32, u32) {
+        match self {
+            Waiting::Channel { id, .. } => (store::Network::MeshCore, store::Direction::Received, u32::MAX, *id),
+            Waiting::Direct { id, peer, .. } => (store::Network::MeshCore, store::Direction::Received, *peer, *id),
+        }
+    }
 }
 
 pub struct Companion {
@@ -40,6 +49,8 @@ pub struct Companion {
     reboot: bool,
     loc_policy: u8,
     manual_location: Option<(i32, i32)>,
+    /// Cal avisar l'app que queden missatges, quan la reserva de la bústia era plena.
+    nudge: bool,
 }
 
 static ENGINE: Mutex<Option<Companion>> = Mutex::new(None);
@@ -85,6 +96,7 @@ pub fn init(mut nvs: EspDefaultNvs) -> Result<(), Box<dyn std::error::Error>> {
         reboot: false,
         loc_policy,
         manual_location,
+        nudge: false,
     });
     Ok(())
 }
@@ -177,6 +189,8 @@ impl Companion {
                     let (sf, cr) = config::modulation(self.config.frequency);
                     out[56..58].copy_from_slice(&[sf, cr]);
                 }
+                // L'app, en veure 0x83, demana missatges fins que rep «no n'hi ha més».
+                if self.backlog() { self.push(&[0x83]); }
                 return len;
             }
             _ if !self.started => &[1, 4], // BAD_STATE.
@@ -223,15 +237,27 @@ impl Companion {
                 }
             }
             [10] => {
-                let Some(message) = self.waiting.front() else { return reply_into(&[10], out) };
-                let len = match message {
-                    Waiting::Channel { index, timestamp, snr, path, text } =>
-                        companion::incoming_text(self.version, *index, *timestamp, *snr, *path, text, out),
-                    Waiting::Direct { prefix, path_len, txt_type, timestamp, snr, text } =>
-                        companion::incoming_direct(self.version, prefix, *path_len, *txt_type, *timestamp, *snr, text, out),
-                };
-                if len != 0 { self.waiting.pop_front(); }
-                return len;
+                // 10 = RESP_CODE_NO_MORE_MSGS: l'app deixa de demanar.
+                // Primer els de la bústia que no són a la cua de memòria (els més antics).
+                if store::oldest_for_app(store::Network::MeshCore, Some(store::Direction::Received)).is_some() {
+                    return self.serve_stored(out);
+                }
+                if let Some(message) = self.waiting.front() {
+                    let len = match message {
+                        Waiting::Channel { index, timestamp, snr, path, text, .. } =>
+                            companion::incoming_text(self.version, *index, *timestamp, *snr, *path, text, out),
+                        Waiting::Direct { prefix, path_len, txt_type, timestamp, snr, text, .. } =>
+                            companion::incoming_direct(self.version, prefix, *path_len, *txt_type, *timestamp, *snr, text, out),
+                    };
+                    if len != 0 {
+                        if let Some(item) = self.waiting.pop_front() {
+                            let _ = store::commit_app(item.app_key());
+                        }
+                        self.note_more();
+                        return len;
+                    }
+                }
+                return self.serve_stored(out);
             }
             [12, dbm, ..] => return command_status(self.config.set_tx_power(&mut self.nvs, *dbm), out),
             [13, key @ ..] if key.len() == 32 => return command_status(self.config.reset_path(&mut self.nvs, key), out),
@@ -504,15 +530,16 @@ impl Companion {
                 let Ok(text) = heapless::String::<160>::try_from(text) else { return false };
                 let path_len = if frame.route == ROUTE_DIRECT { 0xff } else { frame.path.len() as u8 };
                 let prefix: [u8; 6] = key[..6].try_into().unwrap();
-                if self.waiting.is_full() { self.waiting.pop_front(); }
+                let id = u32::from_le_bytes(hash);
+                let peer = u32::from_le_bytes(key[..4].try_into().unwrap());
                 store::record(store::Message {
                     network: store::Network::MeshCore, direction: store::Direction::Received, flags: 0,
                     protection: store::Protection::EndToEnd, delivery: store::Delivery::None,
-                    id: u32::from_le_bytes(hash), peer: u32::from_le_bytes(key[..4].try_into().unwrap()),
+                    id, peer,
                     channel: 0xff, hops: (path_len != 0xff).then_some(path_len), rssi: None, snr: Some(snr),
                     time_source: store::TimeSource::Sender, timestamp, text: text.as_str().into(),
                 });
-                let _ = self.waiting.push_back(Waiting::Direct { prefix, path_len, txt_type: 0, timestamp, snr, text });
+                self.enqueue_waiting(Waiting::Direct { prefix, path_len, txt_type: 0, timestamp, snr, text, id, peer });
                 self.push(&[0x83]);
                 log!("GuaitaMesh P8 | MeshCore directe rebut");
                 true
@@ -530,6 +557,69 @@ impl Companion {
             }
             _ => false,
         }
+    }
+}
+
+impl Companion {
+    fn enqueue_waiting(&mut self, item: Waiting) {
+        if self.waiting.is_full() {
+            if let Some(old) = self.waiting.pop_front() {
+                store::release_queued(old.app_key());
+            }
+        }
+        let _ = store::queue_for_app(item.app_key());
+        let _ = self.waiting.push_back(item);
+    }
+
+    fn backlog(&self) -> bool {
+        !self.waiting.is_empty()
+            || store::oldest_for_app(store::Network::MeshCore, Some(store::Direction::Received)).is_some()
+    }
+
+    /// Si encara en queden, un altre 0x83. L'app en torna a demanar un.
+    fn note_more(&mut self) {
+        if self.backlog() { self.push(&[0x83]); }
+    }
+
+    fn contact_prefix(&self, peer: u32) -> Option<[u8; 6]> {
+        let bytes = peer.to_le_bytes();
+        self.config.contacts.iter()
+            .find(|record| record[KEY.start..KEY.start + 4] == bytes)
+            .map(|record| record[KEY.start..KEY.start + 6].try_into().unwrap())
+    }
+
+    fn write_stored(&self, message: &store::Message, out: &mut [u8]) -> usize {
+        let text = crate::mailbox::truncate(&message.text, companion::MAX_TEXT);
+        let snr = message.snr.unwrap_or(0);
+        let path = message.hops.unwrap_or(0xff);
+        if message.channel == 0xff {
+            let prefix = self.contact_prefix(message.peer).unwrap_or_else(|| {
+                let bytes = message.peer.to_le_bytes();
+                [bytes[0], bytes[1], bytes[2], bytes[3], 0, 0]
+            });
+            companion::incoming_direct(self.version, &prefix, path, 0, message.timestamp, snr, text, out)
+        } else {
+            companion::incoming_text(self.version, message.channel, message.timestamp, snr, path, text, out)
+        }
+    }
+
+    fn serve_stored(&mut self, out: &mut [u8]) -> usize {
+        let Some(message) = store::oldest_for_app(store::Network::MeshCore, Some(store::Direction::Received)) else {
+            return reply_into(&[10], out);
+        };
+        if !store::queue_for_app(message.key()) {
+            self.nudge = true;
+            return reply_into(&[10], out);
+        }
+        let len = self.write_stored(&message, out);
+        if len == 0 {
+            let _ = store::commit_app(message.key());
+            log!("GuaitaMesh 2.1 | bústia: text MeshCore no cap a la resposta de l'app");
+            return reply_into(&[10], out);
+        }
+        let _ = store::commit_app(message.key());
+        self.note_more();
+        len
     }
 }
 
@@ -558,7 +648,35 @@ unsafe extern "C" fn guaitamesh_mc_command(input: *const u8, len: usize, output:
     let input = unsafe { std::slice::from_raw_parts(input, len) };
     let output = unsafe { std::slice::from_raw_parts_mut(output, capacity) };
     let Ok(mut state) = ENGINE.lock() else { return 0 };
-    if let Some(engine) = state.as_mut() { engine.command(input, output) } else { 0 }
+    let Some(engine) = state.as_mut() else { return 0 };
+    let before = engine.pushes.len();
+    let length = engine.command(input, output);
+    let announce = engine.pushes.len() > before;
+    drop(state);
+    if announce {
+        // SAFETY: encua l'avís al fil de NimBLE; no s'envia des d'aquest callback.
+        unsafe { guaitamesh_ble_meshcore_event(8) };
+    }
+    length
+}
+
+extern "C" {
+    fn guaitamesh_ble_meshcore_event(flags: u32);
+}
+
+/// Si abans no s'ha pogut avisar (reserva plena), ho torna a provar.
+pub fn announce_backlog() {
+    let announce = ENGINE.lock().ok().and_then(|mut state| {
+        let engine = state.as_mut()?;
+        if !engine.started || !engine.nudge {
+            return None;
+        }
+        engine.nudge = false;
+        engine.backlog().then(|| engine.push(&[0x83]))
+    }).is_some();
+    if announce {
+        unsafe { guaitamesh_ble_meshcore_event(8) };
+    }
 }
 
 /// Ordre rebuda per l'API sèrie (USB). L'accés físic al cable fa d'autenticació,
@@ -803,7 +921,6 @@ pub fn receive(frame: Frame<'_>, snr: i8, path: u8) -> Option<Received> {
             if !engine.recent.iter().any(|entry| *entry == (timestamp, hash)) {
                 if engine.recent.is_full() { engine.recent.pop_front(); }
                 let _ = engine.recent.push_back((timestamp, hash));
-                if engine.waiting.is_full() { engine.waiting.pop_front(); }
                 store::record(store::Message {
                     network: store::Network::MeshCore, direction: store::Direction::Received, flags: 0,
                     protection: engine.channel_protection(index), delivery: store::Delivery::None,
@@ -811,7 +928,7 @@ pub fn receive(frame: Frame<'_>, snr: i8, path: u8) -> Option<Received> {
                     rssi: None, snr: Some(snr), time_source: store::TimeSource::Sender, timestamp,
                     text: text.as_str().into(),
                 });
-                let _ = engine.waiting.push_back(Waiting::Channel { index, timestamp, snr, path, text });
+                engine.enqueue_waiting(Waiting::Channel { index, timestamp, snr, path, text, id: hash });
                 engine.push(&[0x83]);
                 log!("GuaitaMesh P8 | text MeshCore de canal a la cua");
             }

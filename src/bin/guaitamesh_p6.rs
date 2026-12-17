@@ -416,6 +416,10 @@ fn run() -> DiagnosticResult {
         #[cfg(feature = "thinknode-m5-p7")]
         thinknode_m5_store::flush();
         #[cfg(feature = "thinknode-m5-p7")]
+        thinknode_m5_mt::deliver_mailbox();
+        #[cfg(feature = "thinknode-m5-p7")]
+        thinknode_m5_meshcore::announce_backlog();
+        #[cfg(feature = "thinknode-m5-p7")]
         if let Err(error) = gps.poll() {
             log!("GuaitaMesh 1.0 | GPS error: {error}");
         }
