@@ -410,10 +410,18 @@ impl<F: Flash> Mailbox<F> {
 
     /// Marca com a caducats els enviats que encara esperaven sortir o ser
     /// confirmats. Cal cridar-ho una vegada en arrencar, abans d'encuar res.
+    ///
+    /// Un text de canal de MeshCore no rep mai cap confirmació: un cop emès,
+    /// «emès» ja és el seu estat final i no caduca.
     pub fn expire_unfinished(&mut self) -> Result<usize, Error> {
+        let final_when_sent = |entry: &Entry| entry.key.0 == Network::MeshCore && entry.key.2 == u32::MAX;
         let stale: Vec<_> = self.entries.iter()
             .filter(|entry| entry.key.1 == Direction::Sent
-                && matches!(entry.delivery, Delivery::Pending | Delivery::Transmitted | Delivery::DutyLimited))
+                && match entry.delivery {
+                    Delivery::Pending | Delivery::DutyLimited => true,
+                    Delivery::Transmitted => !final_when_sent(entry),
+                    _ => false,
+                })
             .map(|entry| entry.key)
             .collect();
         for key in &stale {
@@ -653,5 +661,29 @@ mod tests {
         }
         assert_eq!(mailbox.counts(Network::Meshtastic).total, 10);
         assert_eq!(mailbox.list(Network::Meshtastic).next().unwrap().key.3, 29);
+    }
+
+    #[test]
+    fn meshcore_channel_texts_stay_sent_after_reboot() {
+        let mut mailbox = Mailbox::open(RamFlash::new(8), DEFAULT_LIMIT).unwrap();
+        // Text de canal de MeshCore (sense ACK possible): emès i en cua.
+        for (id, delivery) in [(1, Delivery::Transmitted), (2, Delivery::Pending)] {
+            let mut sent = message(Network::MeshCore, id, "canal");
+            sent.direction = Direction::Sent;
+            sent.peer = u32::MAX;
+            sent.delivery = delivery;
+            mailbox.record(&sent).unwrap();
+        }
+        // Directe de MeshCore emès: esperava l'ACK del destinatari.
+        let mut direct = message(Network::MeshCore, 3, "directe");
+        direct.direction = Direction::Sent;
+        direct.delivery = Delivery::Transmitted;
+        mailbox.record(&direct).unwrap();
+        let mut mailbox = Mailbox::open(mailbox.into_flash(), DEFAULT_LIMIT).unwrap();
+        assert_eq!(mailbox.expire_unfinished().unwrap(), 2);
+        let mut found: Vec<(u32, Delivery)> = mailbox.list(Network::MeshCore)
+            .filter(|entry| entry.key.1 == Direction::Sent).map(|entry| (entry.key.3, entry.delivery)).collect();
+        found.sort_by_key(|item| item.0);
+        assert_eq!(found, vec![(1, Delivery::Transmitted), (2, Delivery::Expired), (3, Delivery::Expired)]);
     }
 }

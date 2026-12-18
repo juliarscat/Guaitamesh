@@ -473,6 +473,8 @@ pub fn add_community_channel(option: usize) -> bool {
 #[cfg(feature = "thinknode-m5-v2")]
 pub fn set_channel(index: u8, name: &str, psk: &[u8]) -> bool {
     if index == 0 || usize::from(index) >= CHANNEL_SLOTS { return false; }
+    // El secundari sense nom no passa la validació del protobuf en rellegir.
+    if name.is_empty() { return false; }
     if !matches!(psk.len(), 0 | 1 | 16 | 32) { return false; }
     let Ok(name) = name.try_into() else { return false };
     let Some(psk) = heapless::Vec::from_slice(psk).ok() else { return false };

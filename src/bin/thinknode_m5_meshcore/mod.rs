@@ -267,9 +267,18 @@ impl Companion {
             }
             [31, index] => match self.config.channel(*index) {
                 Some(channel) => return companion::channel_info(*index, channel, out),
+                // Com l'oficial (BaseChatMesh::getChannel): una ranura dins de rang sense
+                // canal respon CHANNEL_INFO de zeros; NOT_FOUND només fora de rang. Les apps
+                // miren ranures amb nom buit per trobar-on crear un canal nou.
+                None if (*index as usize) < companion::CHANNELS => {
+                    return companion::channel_info(*index, &[0u8; 48], out);
+                }
                 None => &[1, 2],
             },
-            [32, index, data @ ..] => return command_status(self.config.set_channel(&mut self.nvs, *index, data), out),
+            [32, index, data @ ..] => {
+                log!("GuaitaMesh P8 | MC SET_CHANNEL idx={} len={}", *index, data.len());
+                return command_status(self.config.set_channel(&mut self.nvs, *index, data), out);
+            }
             [9, ..] => {
                 let now = self.now();
                 return command_status(self.config.set_contact(&mut self.nvs, command, now), out);
@@ -832,13 +841,19 @@ pub fn send_channel_text(index: u8, text: &str) -> bool {
 /// Crea o edita un canal MeshCore des de la UI del dispositiu: nom (fins a
 /// 31 bytes) i clau de 16 bytes. Es desa a la NVS com qualsevol altre.
 pub fn set_channel(index: u8, name: &str, key: &[u8; 16]) -> bool {
-    let Ok(mut state) = ENGINE.lock() else { return false };
-    let Some(engine) = state.as_mut() else { return false };
-    if index >= companion::CHANNELS as u8 || name.len() > 32 { return false; }
+    let Ok(mut state) = ENGINE.lock() else { log::warn!("MC canal: l'ENGINE no es pot bloquejar"); return false };
+    let Some(engine) = state.as_mut() else { log::warn!("MC canal: cap engine inicialitzat"); return false };
+    if index >= companion::CHANNELS as u8 || name.len() > 32 {
+        log::warn!("MC canal: idx={index} o nom de {} B fora de lloc", name.len());
+        return false;
+    }
     let mut data = [0u8; 48];
     data[..name.len()].copy_from_slice(name.as_bytes());
     data[32..].copy_from_slice(key);
-    engine.config.set_channel(&mut engine.nvs, index, &data).is_ok()
+    match engine.config.set_channel(&mut engine.nvs, index, &data) {
+        Ok(()) => true,
+        Err(code) => { log::warn!("MC canal: la config ha dit Err({code}) (idx={index}, «{name}»)"); false }
+    }
 }
 
 /// Canals configurats (índex, nom).

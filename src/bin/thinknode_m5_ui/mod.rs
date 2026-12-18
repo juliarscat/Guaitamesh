@@ -286,8 +286,10 @@ fn channel_slots(network: Network) -> usize {
 /// Longituds vàlides de clau manual (nibles hex) per xarxa.
 fn key_hex_ok(network: Network, nibbles: usize) -> bool {
     match network {
-        Network::MeshCore => nibbles == 32,                // clau de 16 bytes
-        Network::Meshtastic => matches!(nibbles, 32 | 64), // 16 o 32 bytes
+        Network::MeshCore => nibbles == 32,                   // clau de 16 bytes
+        // 16 o 32 bytes, i també 1 (2 nibles): la clau curta dels canals
+        // comunitaris.
+        Network::Meshtastic => matches!(nibbles, 2 | 32 | 64),
     }
 }
 
@@ -823,7 +825,7 @@ impl Ui {
                 let shown = format!("{tail}{}", hex_char(self.editor.hex_current));
                 let note = match status.network {
                     Network::MeshCore => "32 nibles (16 bytes)",
-                    Network::Meshtastic => "32 o 64 nibles (16/32 B)",
+                    Network::Meshtastic => "2, 32 o 64 nibles",
                 };
                 let valid = key_hex_ok(status.network, self.editor.hex.len());
                 let title = format!("Canal {} · clau", index);

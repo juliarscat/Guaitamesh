@@ -66,7 +66,9 @@ impl Config {
         let data: [u8; 48] = data.try_into().map_err(|_| 6u8)?;
         let name = &data[..32];
         let end = name.iter().position(|byte| *byte == 0).unwrap_or(32);
-        if (index == 0 && end == 0) || std::str::from_utf8(&name[..end]).ok()
+        // Valida com l'oficial: nom UTF-8 sense caràcters de control. Un nom buit
+        // escombra la ranura — així és com l'app elimina un canal, fins i tot el Public.
+        if std::str::from_utf8(&name[..end]).ok()
             .is_none_or(|name| name.chars().any(char::is_control))
         {
             return Err(6);
