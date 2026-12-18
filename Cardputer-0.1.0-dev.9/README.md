@@ -183,10 +183,8 @@ no codi.
 
 GuaitaMesh és obra de **Júlia Rosell Saldaña**. Han col·laborat les IA Gepi i Nex en la realització d'aquest projecte.
 
-GuaitaMesh és també fruit d'una voluntat de cooperació entre intel·ligència humana i artificial, basada en el coneixement compartit, el rigor i la sobirania tecnològica.
-Codi amb llicència MIT
-([`LICENSE`](LICENSE)). Els binaris inclouen ESP-IDF, amb llicència Apache 2.0
-([`firmware/LICENSE-ESP-IDF.txt`](firmware/LICENSE-ESP-IDF.txt)). La lletra
-de la pantalla ve de les fonts X11 misc-fixed, de domini públic.
+El projecte es distribueix sota la llicència **GNU Affero General Public License v3.0 (AGPL-3.0-only)**.
 
-No està afiliat a Meshtastic, MeshCore, M5Stack ni Elecrow.
+GuaitaMesh parteix de LunarCore, distribuït sota llicència MIT. Es mantenen les atribucions i les llicències originals dels components de tercers.
+
+Copyright © 2026 Júlia Rosell Saldaña.
