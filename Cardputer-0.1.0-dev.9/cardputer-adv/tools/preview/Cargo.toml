@@ -2,7 +2,7 @@
 name = "guaitamesh-cardputer-preview"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "AGPL-3.0-only"
 description = "Renderitza al PC les pantalles del GuaitaMesh del Cardputer ADV amb el seu propi codi de dibuix."
 
 [workspace]
