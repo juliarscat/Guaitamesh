@@ -213,21 +213,15 @@ export RUSTUP_TOOLCHAIN=stable T=x86_64-unknown-linux-gnu
 
 ## Crèdits i llicència
 
-GuaitaMesh és obra de **Júlia Rosell Saldaña**.
-Han col·laborat les IA Gepi i Nex en la realització d'aquest projecte.
+Autoria i llicència
 
-GuaitaMesh és també fruit d'una voluntat de cooperació entre intel·ligència humana i artificial, basada en el coneixement compartit, el rigor i la sobirania tecnològica.
+GuaitaMesh és obra de Júlia Rosell Saldaña. Han col·laborat les IA Gepi i Nex en la realització d'aquest projecte.
 
-GuaitaMesh parteix de LunarCore, un firmware Rust multiprotocol per a ESP32-S3
-amb llicència MIT. El codi d'aquest repositori també té llicència MIT
-([`LICENSE`](LICENSE)). Els binaris inclouen ESP-IDF, amb llicència Apache 2.0
-([`firmware/LICENSE-ESP-IDF.txt`](firmware/LICENSE-ESP-IDF.txt)). La lletra
-de la pantalla ve de les fonts X11 misc-fixed, de domini públic.
+El projecte es distribueix sota la llicència GNU Affero General Public License v3.0 (AGPL-3.0-only).
 
-La compatibilitat amb [Meshtastic](https://meshtastic.org) i
-[MeshCore](https://github.com/meshcore-dev/MeshCore) s'ha implementat a partir
-dels seus formats públics i s'ha contrastat amb el seu codi font. GuaitaMesh no
-està afiliat a cap dels dos projectes ni a Elecrow.
+GuaitaMesh parteix de LunarCore, distribuït sota llicència MIT. Es mantenen les atribucions i les llicències originals dels components de tercers.
+
+Copyright © 2026 Júlia Rosell Saldaña.
 
 ## Perfils de Catalunya i Barcelona
 
