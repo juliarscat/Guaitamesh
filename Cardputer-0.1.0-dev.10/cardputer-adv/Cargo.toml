@@ -4,7 +4,7 @@ version = "0.1.0-dev.9"
 edition = "2021"
 authors = ["Júlia Rosell Saldaña"]
 description = "GuaitaMesh per al M5Stack Cardputer ADV amb Cap LoRa-1262: Meshtastic i MeshCore amb teclat"
-license = "MIT"
+license = "AGPL-3.0-only"
 
 # Projecte independent: no forma part del firmware del ThinkNode M5. Reutilitza
 # sense canvis els mòduls de protocol de `../src` i té còpies pròpies dels que

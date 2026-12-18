@@ -805,7 +805,7 @@ impl Ui {
                 "Autora:",
                 "Júlia Rosell Saldaña",
                 "",
-                "Firmware lliure (MIT), basat en LunarCore.",
+                "Firmware lliure (AGPLv3), basat en LunarCore.",,
                 "No afiliat a Meshtastic, MeshCore ni Elecrow.",
                 "Lletra X11 (domini públic).",
             ], None),
